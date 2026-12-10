@@ -21,10 +21,14 @@ impl Drop for Service {
 }
 impl Service {
     fn start() -> Self {
+        Self::start_with(|_| {})
+    }
+    fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.storage.root = root.path().join("store");
         config.cache.payload_mib = 0;
+        configure(&mut config);
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap();
         drop(socket);
@@ -135,6 +139,114 @@ async fn acknowledged_durable_objects_survive_forced_process_termination() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("shutdown failed to exit");
+}
+
+#[tokio::test]
+async fn background_sealing_recovers_across_process_death() {
+    for point in [
+        "pending_seal_after_handoff",
+        "pending_seal_after_footer_sync",
+    ] {
+        let mut server = Service::start_with(|config| {
+            config.resources.max_object_mib = 1;
+            config.segments.max_size_bytes = (1 << 20) + 1024;
+            config.segments.seal_max_mib_per_second = 1;
+        });
+        server.wait_ready().await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let url = server.url.clone();
+        let put = |payload: Vec<u8>| {
+            client
+                .put(format!("{url}/v1/objects"))
+                .header("content-type", "application/octet-stream")
+                .body(payload)
+                .send()
+        };
+        let first = vec![1; 768 << 10];
+        let new = vec![2; 768 << 10];
+        let hash = put(first.clone())
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()["hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        server.kill();
+        server.restart(Some(point));
+        server.wait_ready().await;
+        let committed = put(new.clone())
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if point == "pending_seal_after_footer_sync" {
+            assert!(
+                committed,
+                "replacement write should finish before the slow background seal"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.child.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background seal failpoint did not abort");
+        server.restart(None);
+        server.wait_ready().await;
+        let read = |hash: &str| {
+            client
+                .get(format!("{}/v1/objects/{hash}", server.url))
+                .send()
+        };
+        let recovered = read(&hash)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(recovered.as_ref(), first);
+        if committed {
+            let digest = blake3::hash(&new).to_hex().to_string();
+            let recovered = read(&digest)
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(recovered.as_ref(), new);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = client
+                    .get(format!("{}/v1/status", server.url))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap();
+                if status["storage"]["pending_seals"] == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pending seal did not finish after restart");
+    }
 }
 
 #[tokio::test]

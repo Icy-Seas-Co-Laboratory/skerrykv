@@ -1,0 +1,21 @@
+{
+  "artifact": "results.json.gz",
+  "compressed_bytes": 1729013,
+  "uncompressed_bytes": 93278178,
+  "sha256": "4640fa1b74b44e3a7934b226e94236a1c6812814e390290b56fd57c3b612ff70",
+  "uncompressed_sha256": "1b4353178b39201d9a0bf83f4f795c88094055bac212c21b155dd43ffd484f13",
+  "primary_native_trials": 152,
+  "source_counts": {
+    "json_files_preserved": 248,
+    "native_http_capacity_reports": 152,
+    "pilot_reports_diagnostic_only": 58,
+    "python_pilot_reports_diagnostic_only": 5,
+    "pilot_reports_excluded_from_groups": 58,
+    "conditioning_diagnostics": 24,
+    "integrity_check_diagnostics": 24,
+    "host_sidecars": 162,
+    "auxiliary_json_files": 38,
+    "invalid_json_files": 0
+  },
+  "method": "Native benchmark reports and host sidecars preserved; interrupted sysstat originals and normalized complete samples both included."
+}

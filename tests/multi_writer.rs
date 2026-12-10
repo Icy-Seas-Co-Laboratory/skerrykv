@@ -186,6 +186,12 @@ fn previous_binary_rejects_multi_lane_store_without_modifying_files() {
             .unwrap()
             .remove(field);
     }
+    old_config
+        .get_mut("segments")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .remove("seal_max_mib_per_second");
     let config_path = config.storage.root.join("config.toml");
     fs::write(&config_path, toml::to_string(&old_config).unwrap()).unwrap();
     let before = snapshot(&config.storage.root);

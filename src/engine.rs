@@ -22,6 +22,7 @@ mod lanes;
 pub(crate) use lanes::PreparedPut;
 pub use lanes::WriteLaneTimingSnapshot;
 mod maintenance;
+mod sealing;
 mod timings;
 pub use timings::WriteTimingSnapshot;
 mod space;
@@ -63,6 +64,8 @@ pub struct StorageStatus {
     pub active_segment: Option<String>,
     #[serde(default)]
     pub active_segments: Vec<String>,
+    #[serde(default)]
+    pub pending_seals: usize,
     pub active_bytes: u64,
     pub index_bytes: u64,
     pub open_files: usize,
@@ -142,6 +145,7 @@ pub struct Store {
     tombstones: Keyspace,
     retired: Keyspace,
     maintenance: Mutex<()>,
+    seals: sealing::SealQueue,
     _lock: File,
 }
 
@@ -304,7 +308,7 @@ fn encode_meta(m: &Meta) -> Vec<u8> {
 }
 fn decode_meta(id: Uuid, b: &[u8]) -> Result<Meta> {
     ensure!(
-        b.len() >= 85 && (b[0] == 1 || b[0] == 2) && b[1] <= 2,
+        b.len() >= 85 && (b[0] == 1 || b[0] == 2) && b[1] <= sealing::PENDING_SEAL,
         "invalid segment metadata version/state"
     );
     let n = u16_at(b, 2) as usize;
@@ -405,6 +409,13 @@ fn failpoint(name: &str) -> Result<()> {
     Ok(())
 }
 fn digest_prefix(file: &mut File, end: u64) -> Result<[u8; 32]> {
+    digest_prefix_controlled(file, end, |_| true)?.context("segment hashing cancelled")
+}
+fn digest_prefix_controlled(
+    file: &mut File,
+    end: u64,
+    mut proceed: impl FnMut(u64) -> bool,
+) -> Result<Option<[u8; 32]>> {
     file.seek(SeekFrom::Start(0))?;
     let mut h = blake3::Hasher::new();
     let mut left = end;
@@ -414,8 +425,11 @@ fn digest_prefix(file: &mut File, end: u64) -> Result<[u8; 32]> {
         file.read_exact(&mut buf[..n])?;
         h.update(&buf[..n]);
         left -= n as u64;
+        if !proceed(n as u64) {
+            return Ok(None);
+        }
     }
-    Ok(*h.finalize().as_bytes())
+    Ok(Some(*h.finalize().as_bytes()))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1037,6 +1051,7 @@ impl Store {
             tombstones,
             retired,
             maintenance: Mutex::new(()),
+            seals: sealing::SealQueue::default(),
             _lock: lock,
         };
         if repair && store.deletion_enabled() {
@@ -1246,7 +1261,11 @@ impl Store {
                 } else {
                     None
                 };
-                if meta.state == 1 {
+                if meta.state == sealing::PENDING_SEAL {
+                    if repair {
+                        self.seals.enqueue_recovered(id);
+                    }
+                } else if meta.state == 1 {
                     ensure!(
                         physical == meta.end + 96 && meta.physical == physical,
                         "sealed segment length mismatch"
@@ -1499,7 +1518,9 @@ impl Store {
                     a.meta.end + 64 + p.len() as u64 + 96 > self.config.segments.max_size_bytes
                 }) {
                     self.commit_pending(&mut writer, &mut pending)?;
-                    self.seal_locked(&mut writer)?;
+                    if !self.defer_seal(&mut writer)? {
+                        self.seal_locked(&mut writer)?;
+                    }
                 }
                 if writer.active.is_none() {
                     self.create_active(&mut writer)?;
@@ -2116,6 +2137,9 @@ impl Store {
             let (k, v) = item.into_inner()?;
             let meta = decode_meta(Uuid::from_slice(&k)?, &v)?;
             status.segments += 1;
+            if meta.state == sealing::PENDING_SEAL {
+                status.pending_seals += 1;
+            }
             status.payload_bytes += meta.live;
             status.physical_bytes += fs::metadata(segment_path(&self.root, &meta))?.len();
             if meta.state == 0 {
@@ -2155,6 +2179,7 @@ impl Store {
         result
     }
     pub fn seal(&self) -> Result<()> {
+        self.finish_pending_seals_offline()?;
         if self.multi_writer {
             return self.sync_lanes(true);
         }

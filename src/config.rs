@@ -79,12 +79,15 @@ impl Default for Storage {
 pub struct Segments {
     pub max_size_bytes: u64,
     pub growth_factor: u32,
+    /// Maximum scan rate of the background sealer. Zero disables throttling.
+    pub seal_max_mib_per_second: u32,
 }
 impl Default for Segments {
     fn default() -> Self {
         Self {
             max_size_bytes: 8 * 1024 * 1024 * 1024,
             growth_factor: 1,
+            seal_max_mib_per_second: 128,
         }
     }
 }
@@ -151,7 +154,7 @@ impl Default for Resources {
             max_open_segments: 256,
             max_requests: 128,
             max_batch_items: 4096,
-            admission_timeout_ms: 5000,
+            admission_timeout_ms: 20_000,
             max_inflight_per_batch: 32,
             admin_max_requests: 8,
         }

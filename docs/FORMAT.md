@@ -64,6 +64,14 @@ one footer. Its exact file length is `data_end + 96`; no allocation tail remains
 | 84 | 8 | Reserved, zero |
 | 92 | 4 | CRC-32 of footer bytes `[0,92)` |
 
+The v2/v3 service durably publishes segment metadata with state 3 when an
+append segment becomes pending seal. Its committed bytes remain readable, and
+recovery queues it for finalization instead of reopening it for appends. The
+finalizer publishes sealed state only after syncing the footer. It can rewrite
+a footer left by an interrupted attempt. Garbage collection considers only
+sealed segments. Use updated maintenance tools for journals containing pending
+seal transitions.
+
 The segment digest excludes the footer and unused allocation. The footer CRC
 protects its metadata, including the digest. Standalone validation reads the
 last 96 bytes, checks footer identity/end/CRC, verifies the prefix digest, then

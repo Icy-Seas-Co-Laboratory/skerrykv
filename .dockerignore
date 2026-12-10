@@ -3,4 +3,10 @@ target
 .github
 config.toml
 data
+archive
+bench-store
+bench-suite
+skerry-bench-data
+.env
+.env.*
 *.log

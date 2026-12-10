@@ -468,6 +468,10 @@ impl Coordinator {
             *coordinator.gc_handle.lock().await = Some(handle);
         }
         *coordinator.checkpoint_handle.lock().await = checkpoints::spawn(&coordinator);
+        if coordinator.store.deletion_enabled() {
+            coordinator
+                .register_monitor(coordinator.store.start_sealer(coordinator.monitor_stop()));
+        }
         Ok(coordinator)
     }
     pub(crate) fn has_cached_payload(&self, hash: &[u8; 32]) -> bool {

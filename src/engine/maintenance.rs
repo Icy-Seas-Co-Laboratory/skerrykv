@@ -1671,6 +1671,7 @@ impl Store {
             verification_control,
             write_timings,
             stream_checksums,
+            seals,
             _lock,
         } = self;
         #[cfg(test)]
@@ -1701,6 +1702,7 @@ impl Store {
             verification_control,
             write_timings,
             stream_checksums,
+            seals,
         ));
         _lock
     }
@@ -2052,6 +2054,7 @@ pub(super) fn verify_v1(
         stream_checksums: Mutex::new(streaming::ChecksumCache::default()),
         journal: None,
         maintenance: Mutex::new(()),
+        seals: super::sealing::SealQueue::default(),
         _lock: lock,
     };
     store.recover(false, progress)?;
@@ -2174,6 +2177,7 @@ pub(super) fn verify_v2(
         gc_pressure: AtomicBool::new(false),
         journal: None,
         maintenance: Mutex::new(()),
+        seals: super::sealing::SealQueue::default(),
         _lock: lock,
     };
     store.recover(false, progress)?;

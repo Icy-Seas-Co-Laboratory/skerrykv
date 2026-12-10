@@ -2,7 +2,7 @@
 
 Measured locally on 2026-10-29. **Keep `writes.writer_lanes = 1` for this host, and consider a 2 ms gather window.** Parallel append lanes are implemented and opt-in, but the completed matrix does not show a consistent small-write throughput gain on this single APFS volume. A higher lane count is a capability, not a demonstrated performance improvement here.
 
-The [filterable report](MULTI_WRITER_RESULTS.html), [complete tables](MULTI_WRITER_RESULTS.md), and [raw results](MULTI_WRITER_RESULTS.json) retain earlier studies, fresh 0.3.0 controls, each lane count, effective configurations, executable fingerprints, rejected requests, and unknown outcomes. Historical studies with different payloads, concurrency, durability contracts, or benchmark methods remain descriptive comparisons; their rates are not combined into one speedup.
+The [filterable report](MULTI_WRITER_RESULTS.html) and [complete tables](MULTI_WRITER_RESULTS.md) summarize earlier studies, fresh 0.3.0 controls, and each lane count. Historical studies with different payloads, concurrency, durability contracts, or benchmark methods remain descriptive comparisons; their rates are not combined into one speedup.
 
 ## What changed
 
@@ -113,4 +113,4 @@ Before enabling multiple lanes in demos, reproduce a benefit on the target Linux
 
 Build release examples, then use `scripts/benchmark-http-capacity.py` with explicit `--workers 4 8 16 32 64 --writer-lanes 1 2 4 8`, matched offering/warmup/repetition/store limits, and isolated stores. Use `--baseline-config-0-3 --writer-lanes 1` for the preserved 0.3 binary. The `quick`, `writer-stress`, `buffered`, and `pelagia` profiles describe distinct studies. `examples/streaming_capacity_bench.rs` measures streaming separately.
 
-`scripts/summarize-multi-writer-results.py` accepts repeated `--candidate`, `--baseline`, `--historical`, `--streaming`, and `--historical-context` inputs. Use `--baseline-section ''` for direct baseline aggregates and `--output docs/MULTI_WRITER_RESULTS.json`; it also generates Markdown and HTML. Every included source body is embedded in the JSON, including failed budgets and compatibility metadata. Same-lane scaling requires the same executable fingerprint; cross-version comparisons require matching settings and methods represented by the report metadata.
+`scripts/summarize-multi-writer-results.py` accepts repeated `--candidate`, `--baseline`, `--historical`, `--streaming`, and `--historical-context` inputs. Use `--baseline-section ''` for direct baseline aggregates and `--output docs/MULTI_WRITER_RESULTS.json`; it also generates Markdown and HTML. The generated JSON is kept locally and is not tracked. Same-lane scaling requires the same executable fingerprint; cross-version comparisons require matching settings and methods represented by the report metadata.

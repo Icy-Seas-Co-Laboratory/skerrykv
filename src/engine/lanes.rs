@@ -297,7 +297,14 @@ impl Store {
                     uncertified_duplicates = false;
                 }
                 batch_bytes = 0;
-                self.seal_lane(writer)?;
+                let deferred = {
+                    let global = self.writer.lock();
+                    ensure!(!global.faulted, "write coordinator faulted");
+                    self.defer_seal(writer)?
+                };
+                if !deferred {
+                    self.seal_lane(writer)?;
+                }
             }
             if writer.active.is_none() {
                 self.create_lane(lane, writer)?;

@@ -3,8 +3,9 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use skerrykv::config::Config;
+use std::io::Write;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -30,6 +31,21 @@ enum Workload {
 }
 #[derive(Clone, Debug, Parser, Serialize)]
 struct Args {
+    /// Existing server. No server lifecycle or configuration operations are performed.
+    #[arg(long)]
+    external_url: Option<String>,
+    /// Read-only existing objects, fetched and verified before timing.
+    #[arg(long)]
+    existing_fixtures_file: Option<PathBuf>,
+    #[arg(long)]
+    allow_external_writes: bool,
+    /// Append owned generated payload hashes before offering writes.
+    #[arg(long)]
+    created_hashes_file: Option<PathBuf>,
+    #[arg(long)]
+    batch_max_bytes_mib: Option<usize>,
+    #[arg(long, value_parser = ["ssd", "hdd"])]
+    read_policy: Option<String>,
     #[arg(long)]
     binary: PathBuf,
     #[arg(long)]
@@ -87,6 +103,59 @@ struct Args {
     /// Remove writes.writer_lanes when comparing with the pre-multi-writer 0.3 schema.
     #[arg(long)]
     baseline_config_0_3: bool,
+}
+#[derive(Deserialize)]
+struct ExistingFixture {
+    hash: String,
+    bytes: Option<usize>,
+}
+fn validate_external(a: &Args) -> Result<()> {
+    if let Some(url) = &a.external_url {
+        let url = reqwest::Url::parse(url)?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "external URL must be HTTP(S) without credentials, query, or fragment"
+        );
+        if a.existing_fixtures_file.is_some() {
+            ensure!(
+                matches!(a.workload, Workload::RandomGet)
+                    && !a.allow_external_writes
+                    && a.created_hashes_file.is_none(),
+                "existing fixtures require read-only random-get mode"
+            );
+        } else {
+            ensure!(
+                a.allow_external_writes && a.created_hashes_file.is_some(),
+                "external generated workloads seed/write data; require --allow-external-writes and --created-hashes-file"
+            );
+            ensure!(
+                a.max_operations.is_some_and(|n| n > 0) || a.max_store_mib > 0,
+                "external writes require a finite limit"
+            );
+        }
+    } else {
+        ensure!(
+            a.existing_fixtures_file.is_none()
+                && !a.allow_external_writes
+                && a.created_hashes_file.is_none(),
+            "external fixture/write options require --external-url"
+        );
+    }
+    Ok(())
+}
+fn record_generated(manifest: &Option<Arc<Mutex<std::fs::File>>>, items: &[Vec<u8>]) -> Result<()> {
+    if let Some(file) = manifest {
+        let mut file = file.lock().unwrap();
+        for item in items {
+            writeln!(file, "{}", blake3::hash(item).to_hex())?;
+        }
+        file.flush()?;
+    }
+    Ok(())
 }
 struct ChildGuard {
     child: Option<Child>,
@@ -475,6 +544,8 @@ async fn batch(
 #[tokio::main]
 async fn main() -> Result<()> {
     let a = Args::parse();
+    validate_external(&a)?;
+    let external = a.external_url.is_some();
     ensure!(
         a.workers > 0
             && [1, 2, 4, 8].contains(&a.writer_lanes)
@@ -553,8 +624,27 @@ async fn main() -> Result<()> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
-    let url = format!("http://127.0.0.1:{port}");
-    let token = uuid::Uuid::new_v4().to_string();
+    let url = a
+        .external_url
+        .clone()
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let token = if external {
+        std::env::var("SKERRY_BENCH_TOKEN").context("external mode requires SKERRY_BENCH_TOKEN")?
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
+    let manifest = a
+        .created_hashes_file
+        .as_ref()
+        .map(|path| {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)
+                .map(|f| Arc::new(Mutex::new(f)))
+        })
+        .transpose()?;
     let mut config = Config::default();
     config.storage.root = root.join("data");
     config.server.listen = format!("127.0.0.1:{port}");
@@ -564,7 +654,10 @@ async fn main() -> Result<()> {
     }
     config.resources.max_object_mib = a.max_object_mib;
     config.writes.max_pending_mib = a.upload_mib;
-    config.writes.batch_max_bytes_mib = a.upload_mib.min(256);
+    config.writes.batch_max_bytes_mib = a.batch_max_bytes_mib.unwrap_or(a.upload_mib.min(256));
+    if let Some(policy) = &a.read_policy {
+        config.reads.policy = policy.clone();
+    }
     config.writes.batch_max_delay_ms = a.batch_delay_ms;
     config.cache.payload_mib = a.cache_mib;
     config.mcp.enabled = false;
@@ -577,32 +670,42 @@ async fn main() -> Result<()> {
         a.commit_delay_ms,
     )?;
     let config_path = root.join("config.toml");
-    std::fs::write(&config_path, toml::to_string_pretty(&effective_config)?)?;
+    if !external {
+        std::fs::write(&config_path, toml::to_string_pretty(&effective_config)?)?;
+    }
     // Keep the report aligned with the exact TOML written to disk, especially
     // when targeting a legacy server schema.
     let config_fingerprint = blake3::hash(toml::to_string(&effective_config)?.as_bytes())
         .to_hex()
         .to_string();
     let config = effective_config.clone();
-    let log = std::fs::File::create(root.join("server.log"))?;
-    let mut server = Command::new(&binary);
-    server.arg("serve").arg("--config").arg(&config_path);
-    clear_inherited_skerry_env(&mut server, std::env::vars_os().map(|(key, _)| key));
-    let server = server
-        .env("SKERRY_TOKEN", &token)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(log)
-        .kill_on_drop(true)
-        .spawn()?;
-    child.child = Some(server);
+    if !external {
+        let log = std::fs::File::create(root.join("server.log"))?;
+        let mut server = Command::new(&binary);
+        server.arg("serve").arg("--config").arg(&config_path);
+        clear_inherited_skerry_env(&mut server, std::env::vars_os().map(|(key, _)| key));
+        let server = server
+            .env("SKERRY_TOKEN", &token)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()?;
+        child.child = Some(server);
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(a.timeout_seconds))
         .pool_max_idle_per_host(a.workers + 4)
         .build()?;
     let ready_deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Some(status) = child.child.as_mut().unwrap().try_wait()? {
+        if let Some(status) = child
+            .child
+            .as_mut()
+            .map(|child| child.try_wait())
+            .transpose()?
+            .flatten()
+        {
             anyhow::bail!(
                 "server exited before ready: {status}; log: {}",
                 root.join("server.log").display()
@@ -619,31 +722,98 @@ async fn main() -> Result<()> {
         ensure!(Instant::now() < ready_deadline, "server readiness timeout");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let fixtures = Arc::new(
-        (0..fixture_count)
+    let generated_fixtures = Arc::new(
+        (0..if a.existing_fixtures_file.is_some() {
+            0
+        } else {
+            fixture_count
+        })
             .map(|i| payload(a.seed, u64::MAX, i as u64, a.payload_bytes))
             .collect::<Vec<_>>(),
     );
-    let fixture_hashes = Arc::new(fixtures.iter().map(|x| blake3::hash(x)).collect::<Vec<_>>());
-    ensure!(
-        fixture_bytes as u64 <= max_store_bytes,
-        "fixture exceeds store budget"
-    );
-    let seed_batch_items = if fixture_count > 256 {
-        256.min((16 * 1024 * 1024 / a.payload_bytes).max(1))
-    } else {
-        a.batch_items
-            .min((256 * 1024 * 1024 / a.payload_bytes).max(1))
-    };
-    for group_start in (0..fixtures.len()).step_by(seed_batch_items) {
-        let group_end = (group_start + seed_batch_items).min(fixtures.len());
-        let items = fixtures[group_start..group_end].to_vec();
-        let (ok, rejected, unknown, _, error) =
-            batch(&client, &url, &token, items, Instant::now()).await;
+    let fixture_preparation_started = Instant::now();
+    let fixtures = if let Some(path) = &a.existing_fixtures_file {
+        let refs: Vec<ExistingFixture> = serde_json::from_slice(&std::fs::read(path)?)?;
         ensure!(
-            ok == (group_end - group_start) as u64 && rejected == 0 && unknown == 0,
-            "fixture batch write failed (ok={ok}, rejected={rejected}, unknown={unknown}, error={error:?})"
+            !refs.is_empty() && refs.len() <= 4096,
+            "external fixtures must contain 1..=4096 objects"
         );
+        let budget = a
+            .client_memory_mib
+            .checked_mul(1024 * 1024)
+            .context("memory budget overflow")?
+            .min(512 * 1024 * 1024);
+        let mut total = 0usize;
+        let mut loaded = Vec::new();
+        for item in refs {
+            let hash =
+                blake3::Hash::from_hex(&item.hash).context("invalid external fixture hash")?;
+            let response = client
+                .get(format!("{url}/v1/objects/{}", hash.to_hex()))
+                .bearer_auth(&token)
+                .send()
+                .await?
+                .error_for_status()?;
+            let remaining = budget.checked_sub(total).context("fixture byte overflow")?;
+            if let Some(length) = response.content_length() {
+                ensure!(
+                    length <= remaining as u64 && item.bytes.is_none_or(|n| n as u64 == length),
+                    "external fixture size exceeds budget or expected length"
+                );
+            }
+            let mut data = Vec::new();
+            let mut chunks = response.bytes_stream();
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk?;
+                ensure!(
+                    chunk.len() <= remaining.saturating_sub(data.len()),
+                    "external fixtures exceed client memory budget"
+                );
+                data.extend_from_slice(&chunk);
+            }
+            ensure!(
+                item.bytes.is_none_or(|n| n == data.len()) && blake3::hash(&data) == hash,
+                "external fixture hash/length mismatch"
+            );
+            total = total
+                .checked_add(data.len())
+                .context("fixture byte overflow")?;
+            loaded.push(data);
+        }
+        Arc::new(loaded)
+    } else {
+        generated_fixtures
+    };
+    let fixture_preparation_seconds = fixture_preparation_started.elapsed().as_secs_f64();
+    let fixture_bytes = fixtures.iter().map(Vec::len).sum::<usize>();
+    let memory_estimate = if a.existing_fixtures_file.is_some() {
+        fixture_bytes
+    } else {
+        memory_estimate
+    };
+    let fixture_hashes = Arc::new(fixtures.iter().map(|x| blake3::hash(x)).collect::<Vec<_>>());
+    if a.existing_fixtures_file.is_none() {
+        ensure!(
+            fixture_bytes as u64 <= max_store_bytes,
+            "fixture exceeds store budget"
+        );
+        let seed_batch_items = if fixture_count > 256 {
+            256.min((16 * 1024 * 1024 / a.payload_bytes).max(1))
+        } else {
+            a.batch_items
+                .min((256 * 1024 * 1024 / a.payload_bytes).max(1))
+        };
+        for group_start in (0..fixtures.len()).step_by(seed_batch_items) {
+            let group_end = (group_start + seed_batch_items).min(fixtures.len());
+            let items = fixtures[group_start..group_end].to_vec();
+            record_generated(&manifest, &items)?;
+            let (ok, rejected, unknown, _, error) =
+                batch(&client, &url, &token, items, Instant::now()).await;
+            ensure!(
+                ok == (group_end - group_start) as u64 && rejected == 0 && unknown == 0,
+                "fixture batch write failed (ok={ok}, rejected={rejected}, unknown={unknown}, error={error:?})"
+            );
+        }
     }
     let warm_end = Instant::now() + Duration::from_secs(a.warmup_seconds);
     let mut warm_index = 0usize;
@@ -731,6 +901,7 @@ async fn main() -> Result<()> {
         let reserved = reserved.clone();
         let operations = operations.clone();
         let limited = limited.clone();
+        let manifest = manifest.clone();
         tasks.push(tokio::spawn(async move {
             let mut seq = 0u64;
             while Instant::now() < end {
@@ -809,6 +980,9 @@ async fn main() -> Result<()> {
                     } else {
                         payload(a.seed, worker as u64, seq, a.payload_bytes)
                     };
+                    if let Err(error) = record_generated(&manifest, std::slice::from_ref(&data)) {
+                        panic!("manifest recording failed: {error}");
+                    }
                     match put(&client, &url, &token, data).await {
                         Ok((d, n)) => {
                             if !duplicate_outcome_valid(&a.workload, d) {
@@ -834,9 +1008,12 @@ async fn main() -> Result<()> {
                         }
                     }
                 } else {
-                    let items = (0..count)
+                    let items: Vec<Vec<u8>> = (0..count)
                         .map(|i| payload(a.seed, worker as u64, seq + i as u64, a.payload_bytes))
                         .collect();
+                    if let Err(error) = record_generated(&manifest, &items) {
+                        panic!("manifest recording failed: {error}");
+                    }
                     let (ok, rejected, unknown, times, error) =
                         batch(&client, &url, &token, items, started).await;
                     s.success = ok;
@@ -988,6 +1165,18 @@ async fn main() -> Result<()> {
     let cache_stats: serde_json::Value = cache_response.json().await?;
     let s = stats.lock().unwrap().clone();
     let mut report = serde_json::json!({"benchmark":"http_capacity", "config_fingerprint":config_fingerprint, "logical_counter_snapshots":{"before":{"status":pre_load_status,"metrics":pre_load_metrics},"after":{"status":post_load_status,"metrics":post_load_metrics}}, "phase_seconds":{"load_window":measurement,"load_and_drain":elapsed,"drain":(elapsed-measurement).max(0.0)}, "method":"closed-loop; GET warmup cycles through the fixture set; includes operations started in the window and their complete drain; no coordinated-omission correction", "measurement_limitations":["closed-loop workload; no coordinated omission correction", "logical payload budget is not physical disk usage", "latency percentiles use a bounded deterministic reservoir", "single PUT HTTP 503 is rejected; other errors are unknown", "batch duplicates cannot be identified from protocol", "unknown_items includes unresolved reads; failed_read_items and unknown_write_items are reported separately"], "config":a, "server_config":config, "server_config_compatibility":{"legacy_config":a.legacy_config,"target_schema":if a.legacy_config{"0.2.2-compatible"}else if a.baseline_config_0_3{"0.3-compatible"}else{"current"},"removed_fields":removed_legacy_fields}, "environment":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"binary_version":binary_version,"binary_blake3":binary_hash,"store_path":root,"store_retained":a.keep_store,"estimated_client_payload_bytes":memory_estimate}, "summary":{"attempted_requests":s.requests,"failed_requests":s.failed_requests,"successful_items":s.success,"successful_read_items":s.read_success,"successful_write_items":s.write_success,"read_ops_per_second":s.read_success as f64/elapsed,"write_ops_per_second":s.write_success as f64/elapsed,"rejected_items":s.rejected,"unknown_items":s.unknown,"failed_read_items":s.failed_read_items,"unknown_write_items":s.unknown_write_items,"successful_bytes":s.bytes,"duplicates":s.duplicates,"duration_seconds":elapsed,"load_seconds":measurement,"drain_seconds":(elapsed-measurement).max(0.0),"requests_per_second":s.requests as f64/measurement,"item_ops_per_second":s.success as f64/elapsed,"bytes_per_second":s.bytes as f64/elapsed,"store_limited":limited.load(Ordering::Relaxed),"logical_bytes_reserved":reserved.load(Ordering::Relaxed)},"latency":{"request_ms":with_total(percentiles(&s.latencies),s.requests,s.latency_max),"item_ack_ms":with_total(percentiles(&s.item_latencies),s.success,s.item_latency_max),"success_request_ms":with_total(percentiles(&s.success_request_latencies),s.requests-s.failed_requests,s.success_request_max),"error_request_ms":with_total(percentiles(&s.error_request_latencies),s.failed_requests,s.error_request_max)},"errors":s.errors,"cache_stats_before":cache_stats_before,"cache_stats_final":{"hits":cache_stats.get("hits"),"misses":cache_stats.get("misses"),"bytes":cache_stats.get("bytes"),"retained_bytes":cache_stats.get("retained_bytes"),"metadata_bytes":cache_stats.get("metadata_bytes"),"metadata_budget_bytes":cache_stats.get("metadata_budget_bytes"),"raw":cache_stats},"probes":probes});
+    if external {
+        report["config_fingerprint"] = serde_json::Value::Null;
+        report["server_config"] = serde_json::Value::Null;
+        report["server_config_compatibility"] = serde_json::json!({"target_schema":"externally managed; configuration not applied or inspected"});
+        report["environment"]["external_server"] = serde_json::Value::Bool(true);
+        report["environment"]["existing_fixture_fetch_warms_os_cache"] =
+            serde_json::Value::Bool(a.existing_fixtures_file.is_some());
+        report["environment"]["store_path"] = serde_json::Value::Null;
+        if a.existing_fixtures_file.is_some() {
+            report["environment"]["existing_fixture_preparation"] = serde_json::json!({"method":"warmed-existing-fixtures; full verified GET before measurement; not cold reads", "seconds":fixture_preparation_seconds,"payload_bytes":fixture_bytes,"objects":fixtures.len(),"failed_refs":0});
+        }
+    }
     report["workload_notes"] = serde_json::Value::String(
         if matches!(a.workload, Workload::SkewPut) {
             "Skew-put deterministically generates distinct 4 KiB payloads with hash[0]&7==0; client hashing/rejection sampling CPU is included. Same-host localhost results include client CPU and scheduling contention; separate client/server hosts are preferable for server-capacity attribution.".into()
@@ -1013,8 +1202,10 @@ async fn main() -> Result<()> {
         })
     });
     std::fs::write(&a.output, serde_json::to_vec_pretty(&report)?)?;
-    child.child.as_mut().unwrap().kill().await?;
-    let _ = child.child.as_mut().unwrap().wait().await;
+    if let Some(server) = child.child.as_mut() {
+        server.kill().await?;
+        let _ = server.wait().await;
+    }
     ensure!(
         !integrity_error,
         "integrity or protocol validation failed; see output report"
@@ -1024,6 +1215,104 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn external_args(extra: &[&str]) -> Args {
+        let mut words = vec![
+            "bench",
+            "--binary",
+            "/bin/skerry",
+            "--store-parent",
+            "/tmp",
+            "--output",
+            "/tmp/report",
+            "--external-url",
+            "http://127.0.0.1:7788",
+        ];
+        words.extend_from_slice(extra);
+        Args::parse_from(words)
+    }
+    #[test]
+    fn external_modes_require_explicit_write_authority_or_read_only_refs() {
+        assert!(validate_external(&external_args(&[])).is_err());
+        assert!(validate_external(&external_args(&["--allow-external-writes"])).is_err());
+        assert!(
+            validate_external(&external_args(&[
+                "--allow-external-writes",
+                "--created-hashes-file",
+                "/tmp/owned"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            validate_external(&external_args(&[
+                "--workload",
+                "random-get",
+                "--existing-fixtures-file",
+                "/tmp/refs"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            validate_external(&external_args(&[
+                "--workload",
+                "mixed",
+                "--existing-fixtures-file",
+                "/tmp/refs"
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_external(&external_args(&[
+                "--workload",
+                "random-get",
+                "--existing-fixtures-file",
+                "/tmp/refs",
+                "--allow-external-writes",
+                "--created-hashes-file",
+                "/tmp/owned"
+            ]))
+            .is_err()
+        );
+    }
+    #[test]
+    fn external_url_rejects_embedded_credentials_and_query() {
+        let mut a = external_args(&[
+            "--workload",
+            "random-get",
+            "--existing-fixtures-file",
+            "/tmp/refs",
+        ]);
+        for value in [
+            "http://user:secret@host",
+            "http://host?token=secret",
+            "file:///tmp/socket",
+        ] {
+            a.external_url = Some(value.into());
+            assert!(validate_external(&a).is_err());
+        }
+        let serialized = serde_json::to_value(external_args(&[
+            "--allow-external-writes",
+            "--created-hashes-file",
+            "/tmp/owned",
+        ]))
+        .unwrap();
+        assert!(serialized.get("token").is_none());
+    }
+    #[test]
+    fn generated_hash_manifest_is_written_before_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("hashes");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let manifest = Some(Arc::new(Mutex::new(file)));
+        record_generated(&manifest, &[b"owned payload".to_vec()]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("{}\n", blake3::hash(b"owned payload").to_hex())
+        );
+    }
     #[test]
     fn benchmark_child_removes_inherited_skerry_variables_before_setting_token() {
         let mut command = Command::new("skerry");

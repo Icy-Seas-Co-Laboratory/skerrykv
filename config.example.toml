@@ -13,6 +13,7 @@ min_free_mib = 256 # Global minimum free-space reserve for writes/checkpoints.
 [segments]
 max_size_bytes = 8589934592
 growth_factor = 1 # 2 enables geometric logical growth, not disk block reservation
+seal_max_mib_per_second = 128 # Background seal scan rate, 0 for unlimited.
 
 [writes]
 writer_lanes = 1 # Opt in to 2, 4, or 8 parallel append lanes; shared durable publication.
@@ -36,7 +37,7 @@ max_inflight_read_mib = 256
 max_open_segments = 256
 max_requests = 128
 max_batch_items = 4096
-admission_timeout_ms = 5000
+admission_timeout_ms = 20000
 max_inflight_per_batch = 32
 admin_max_requests = 8
 

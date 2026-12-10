@@ -538,6 +538,7 @@ async fn metrics(State(app): State<App>) -> ApiResult {
         ("payload_bytes", status.storage.payload_bytes as f64),
         ("segment_file_bytes", status.storage.physical_bytes as f64),
         ("segments", status.storage.segments as f64),
+        ("pending_seals", status.storage.pending_seals as f64),
         ("index_bytes", status.storage.index_bytes as f64),
         ("open_segment_files", status.storage.open_files as f64),
         ("write_queue_bytes", status.write_queue_bytes as f64),

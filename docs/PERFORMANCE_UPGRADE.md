@@ -2,7 +2,7 @@
 
 This note describes the 0.3.0 capacity controls and the I/O tradeoffs they introduce. The defaults retain a 256 MiB payload-cache budget; larger cache profiles are explicit operator choices. See the [measured worker, cache, and streaming results](PERFORMANCE_UPGRADE_RESULTS.md).
 
-## Capacity defaults
+## Current capacity defaults
 
 | Area | Default | Effect |
 | --- | ---: | --- |
@@ -13,11 +13,14 @@ This note describes the 0.3.0 capacity controls and the I/O tradeoffs they intro
 | Stream checksum tables | `streaming.checksum_cache_mib = 16` | Retained per-chunk BLAKE3 tables; one maximum-object table must fit. Zero disables retention and bounds tables by the configured read concurrency. |
 | Stream deadlines | `transfer_timeout_seconds = 3600`, `idle_timeout_seconds = 30` | Handler deadline for stream uploads/GET preparation and stalled streamed-GET consumer timeout. Upload body chunks also have a fixed 30-second idle wait. |
 | Write byte budgets | `writes.max_pending_mib = 256`, `writes.batch_max_bytes_mib = 16` | The former bounds upload and queued-write payload bytes; the latter is a write aggregation target. |
-| Batch admission | `resources.max_inflight_per_batch = 32`, `resources.admission_timeout_ms = 5000` | Caps concurrent batch items and time spent waiting for request capacity. |
+| Batch admission | `resources.max_inflight_per_batch = 32`, `resources.admission_timeout_ms = 20000` | Caps concurrent batch items and time spent waiting for admission. An explicit timeout in an existing config takes precedence. |
+| Segment sealing | `segments.seal_max_mib_per_second = 128` | Caps background seal scan bandwidth. Zero disables throttling. |
 | Cache budgets | `payload_mib = 256`, `index_mib = 128`, `metadata_mib = 64` | Separate payload, Fjall block-cache, and estimated cache-index/history budgets. |
 | Checkpoint | enabled, every 300 seconds | A checkpoint is attempted periodically after at least 256 MiB of journal growth. |
 
 The full configuration, including limits and comments, is in [`config.example.toml`](../config.example.toml). Optional `server.admin_listen` and cache settings are described below.
+
+On v2 and v3 stores, the service can rotate to a new append segment while a single worker seals the old one. The worker resumes pending seals after restart. Monitor `storage.pending_seals` in status or `skerry_pending_seals` in metrics. If eight segments are awaiting finalization, further rotations seal inline until the worker catches up.
 
 ## Scale the payload cache deliberately
 
