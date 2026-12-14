@@ -66,6 +66,7 @@ jobs:
     needs: metadata
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    environment: ${{ matrix.target == 'x86_64-pc-windows-msvc' && inputs.release_tag != '' && 'desktop-release' || '' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -107,6 +108,39 @@ jobs:
         run: cargo test --locked --all-targets
       - name: Build release executable
         run: cargo build --release --locked --bin skerry
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: matrix.target == 'x86_64-pc-windows-msvc' && inputs.release_tag != ''
+        with:
+          node-version: '24'
+      - uses: Icy-Seas-Co-Laboratory/IcySeasCourier/.github/actions/setup-windows-signing@cb29ce57b984a481d5c949228f45e898009f6ef9
+        if: matrix.target == 'x86_64-pc-windows-msvc' && inputs.release_tag != ''
+      - name: Sign the Windows release executable
+        if: matrix.target == 'x86_64-pc-windows-msvc' && inputs.release_tag != ''
+        shell: pwsh
+        env:
+          ESIGNER_USERNAME: ${{ secrets.ESIGNER_USERNAME }}
+          ESIGNER_PASSWORD: ${{ secrets.ESIGNER_PASSWORD }}
+          ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET }}
+          ESIGNER_MODE: ${{ vars.ESIGNER_MODE }}
+          WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT }}
+        run: |
+          if ($env:ESIGNER_MODE -cne "PROD") { throw "Set ESIGNER_MODE to PROD in desktop-release." }
+          foreach ($name in "ESIGNER_USERNAME", "ESIGNER_PASSWORD", "ESIGNER_TOTP_SECRET") {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Set the $name secret in desktop-release."
+            }
+          }
+          if ($env:WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT -notmatch '^[A-Fa-f0-9]{40}$') {
+            throw "Set WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT in desktop-release."
+          }
+          $signedFile = Join-Path $env:GITHUB_WORKSPACE "target/x86_64-pc-windows-msvc/release/skerry.exe"
+          node $env:WINDOWS_SIGNER $signedFile
+          if ($LASTEXITCODE -ne 0) { throw "CodeSignTool could not sign skerry.exe." }
+          $signature = Get-AuthenticodeSignature -LiteralPath $signedFile
+          if ($signature.Status -ne "Valid" -or -not $signature.TimeStamperCertificate -or
+              $signature.SignerCertificate.Thumbprint -ne $env:WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT) {
+            throw "Expected a valid, timestamped signature from the configured certificate on '$signedFile'. Status: $($signature.Status)."
+          }
       - name: Release maintenance smoke
         run: python scripts/smoke-maintenance.py --binary target/${{ matrix.target }}/release/${{ matrix.binary }}
       - name: Package native release

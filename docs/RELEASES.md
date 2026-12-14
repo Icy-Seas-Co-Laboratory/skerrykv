@@ -16,7 +16,8 @@ sudo install -m 755 skerry /usr/local/bin/skerry
 ```
 
 On Windows, use `Get-FileHash -Algorithm SHA256` to compare the archive with its
-sidecar, expand the ZIP, and put `skerry.exe` in a directory on PATH. Preserve
+sidecar, expand the ZIP, and use `Get-AuthenticodeSignature .\skerry.exe` to
+check the publisher signature before putting the executable on PATH. Preserve
 your own configuration and data when upgrading. No service is started by unpacking.
 macOS archives are not notarized; only approve a downloaded executable after
 verifying its source and checksum through your usual macOS security controls.
@@ -51,5 +52,11 @@ not replace a newer latest release.
 Native archives contain `build-info.json` identifying the version, Rust target
 and exact Git commit. Archive file ordering, permissions and timestamps are
 normalized for the same input executable; this is not a claim of independently
-reproducible compiler output. macOS signing/notarization and Windows Authenticode
-signing require separately configured developer identities.
+reproducible compiler output.
+
+Windows release builds sign `skerry.exe` using SSL.com eSigner before the
+maintenance smoke test and ZIP packaging. In the `desktop-release` environment
+set `ESIGNER_USERNAME`, `ESIGNER_PASSWORD`, and `ESIGNER_TOTP_SECRET` as secrets.
+Set `ESIGNER_MODE` to `PROD` and `WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT` to the
+production certificate's SHA-1 thumbprint. Allow release tags matching `v*` and
+the default branch for the existing release retry workflow to use the environment.
