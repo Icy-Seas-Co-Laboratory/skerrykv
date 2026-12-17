@@ -141,6 +141,10 @@ pub struct Resources {
     pub max_inflight_read_mib: usize,
     pub max_open_segments: usize,
     pub max_requests: usize,
+    /// Request slots withheld from write admission so reads can still enter the
+    /// shared request budget during sustained write traffic. Zero preserves the
+    /// historical single shared-pool behavior.
+    pub read_reserved_requests: usize,
     pub max_batch_items: usize,
     pub admission_timeout_ms: u64,
     pub max_inflight_per_batch: usize,
@@ -153,6 +157,7 @@ impl Default for Resources {
             max_inflight_read_mib: 256,
             max_open_segments: 256,
             max_requests: 128,
+            read_reserved_requests: 0,
             max_batch_items: 4096,
             admission_timeout_ms: 20_000,
             max_inflight_per_batch: 32,
@@ -531,6 +536,10 @@ impl Config {
             "reads.queue_items must be 1..65536"
         );
         ensure!(
+            self.resources.read_reserved_requests < self.resources.max_requests,
+            "resources.read_reserved_requests must be less than resources.max_requests"
+        );
+        ensure!(
             matches!(self.writes.writer_lanes, 1 | 2 | 4 | 8),
             "writes.writer_lanes must be 1, 2, 4, or 8"
         );
@@ -747,6 +756,10 @@ mod tests {
         let mut invalid = c;
         invalid.resources.max_inflight_read_mib = 1;
         assert!(invalid.validate().is_err());
+        let mut invalid_reservation = Config::default();
+        invalid_reservation.resources.read_reserved_requests =
+            invalid_reservation.resources.max_requests;
+        assert!(invalid_reservation.validate().is_err());
         assert!(toml::from_str::<Config>("[reads]\npolciy='ssd'").is_err());
     }
     #[test]

@@ -1515,8 +1515,13 @@ impl Store {
         );
         let mut new_hashes = HashSet::new();
         let mut required_space = 0u64;
+        let mut append = Vec::with_capacity(hashes.len());
         for (payload, hash) in payloads.iter().zip(hashes) {
-            if !new_hashes.insert(*hash) || self.objects.contains_key(*hash)? {
+            // The legacy writer lock fences other publications and deletes
+            // until this batch finishes. Reuse the membership check below.
+            let is_new = new_hashes.insert(*hash) && !self.objects.contains_key(*hash)?;
+            append.push(is_new);
+            if !is_new {
                 continue;
             }
             required_space = required_space
@@ -1532,10 +1537,9 @@ impl Store {
         let result = (|| {
             let mut results = vec![];
             let mut pending: Vec<([u8; 32], Location)> = vec![];
-            let mut seen = HashSet::new();
-            for (p, hash) in payloads.iter().zip(hashes) {
+            for ((p, hash), is_new) in payloads.iter().zip(hashes).zip(append) {
                 let hash = *hash;
-                if self.objects.contains_key(hash)? || !seen.insert(hash) {
+                if !is_new {
                     results.push(PutResult {
                         hash,
                         duplicate: true,

@@ -36,8 +36,10 @@ pub const BATCH_MEDIA_TYPE: &str = "application/vnd.skerry.batch-v1";
 pub const FRAME_HEADER_LEN: usize = 56;
 const REQUEST_PUT: u8 = 1;
 const REQUEST_GET: u8 = 2;
+pub const REQUEST_DELETE: u8 = 3;
 const RESULT_PUT: u8 = 129;
 const RESULT_GET: u8 = 130;
+pub const RESULT_DELETE: u8 = 131;
 const TERMINAL_ERROR: u8 = 255;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -266,6 +268,7 @@ pub fn router_with_mcp_credentials(
         )
         .route("/v1/objects/batch-get", post(batch_get))
         .route("/v1/objects/batch-put", post(batch_put))
+        .route("/v1/objects/batch-delete", post(batch_delete))
         .route("/v1/cache/stats", get(cache_stats))
         .route("/v1/admin/cache-clear", post(cache_clear))
         .route("/v1/admin/gc", post(collect_garbage))
@@ -331,7 +334,10 @@ async fn admission(State(app): State<App>, req: Request, next: Next) -> Response
         // Deletion always requires an explicitly configured service credential.
         if ((req.method() == axum::http::Method::DELETE && path.starts_with("/v1/objects/"))
             || (req.method() == axum::http::Method::POST
-                && matches!(path, "/v1/admin/gc" | "/v1/admin/checkpoint")))
+                && matches!(
+                    path,
+                    "/v1/objects/batch-delete" | "/v1/admin/gc" | "/v1/admin/checkpoint"
+                )))
             && (app.token.is_none() || !admin)
         {
             return ApiError(
@@ -1185,7 +1191,9 @@ impl Decoder {
         if payload_len != (frame_len - FRAME_HEADER_LEN) as u64 {
             return Err(anyhow!("inconsistent batch lengths"));
         }
-        if kind == REQUEST_GET && payload_len != 0 || kind == REQUEST_PUT && hash != [0; 32] {
+        if (matches!(kind, REQUEST_GET | REQUEST_DELETE) && payload_len != 0)
+            || (kind == REQUEST_PUT && hash != [0; 32])
+        {
             return Err(anyhow!("invalid batch operation fields"));
         }
         Ok(Some((
@@ -1219,6 +1227,52 @@ fn batch_response(
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+async fn batch_delete(State(app): State<App>, headers: HeaderMap, body: Body) -> ApiResult {
+    check_binary(&headers, true)?;
+    require_v2(&app)?;
+    let stream = async_stream::stream! {
+        let mut decoder = Decoder::new(body);
+        let mut count = 0;
+        loop {
+            let frame = match decoder.next(REQUEST_DELETE, 0).await {
+                Ok(Some(frame)) if count < app.store.config.resources.max_batch_items => frame,
+                Ok(Some(_)) => {
+                    yield Ok(Bytes::from(frame_header(TERMINAL_ERROR, 5, u64::MAX, [0; 32], 0)));
+                    break;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "invalid batch deletion");
+                    yield Ok(Bytes::from(frame_header(TERMINAL_ERROR, 3, u64::MAX, [0; 32], 0)));
+                    break;
+                }
+            };
+            count += 1;
+            // Await durable completion before accepting the next item. This
+            // also keeps repeated digests in request order.
+            match app.store.delete(frame.hash).await {
+                Ok(result) => {
+                    let status = u8::from(!result.deleted);
+                    yield Ok(Bytes::from(frame_header(RESULT_DELETE, status, frame.ordinal, frame.hash, 0)));
+                }
+                Err(error) => {
+                    tracing::error!(%error, "batch deletion failed");
+                    let status = if error.downcast_ref::<ResourceExhausted>().is_some()
+                        || error.downcast_ref::<crate::engine::StorageFull>().is_some()
+                    {
+                        5
+                    } else {
+                        6
+                    };
+                    yield Ok(Bytes::from(frame_header(RESULT_DELETE, status, frame.ordinal, frame.hash, 0)));
+                    break;
+                }
+            }
+        }
+    };
+    Ok(batch_response(stream))
 }
 
 async fn batch_put(State(app): State<App>, headers: HeaderMap, body: Body) -> ApiResult {

@@ -36,6 +36,7 @@ max_object_mib = 64
 max_inflight_read_mib = 256
 max_open_segments = 256
 max_requests = 256
+read_reserved_requests = 0 # Set below max_requests to reserve shared admission for reads.
 max_batch_items = 4096
 admission_timeout_ms = 20000
 max_inflight_per_batch = 32

@@ -89,13 +89,16 @@ When configured, add `-H "Authorization: Bearer $SKERRY_TOKEN"`. All endpoints e
 | DELETE | `/v1/objects/{hash}` | Delete by hash; service administrator credential required; idempotent 204 |
 | POST | `/v1/objects/batch-put` | Streaming binary per-item results |
 | POST | `/v1/objects/batch-get` | Streaming binary payloads and statuses |
+| POST | `/v1/objects/batch-delete` | Streaming binary per-item delete results; service administrator credential required |
 | GET | `/v1/cache/stats` | Cache counters |
 | POST | `/v1/admin/cache-clear` | Evict resident payload cache |
 | POST | `/v1/admin/gc` | Run a collection pass; service administrator credential required |
 | POST | `/v1/admin/checkpoint` | Checkpoint the v2 journal; service administrator credential required |
 | POST | `/v1/admin/shutdown` | Begin graceful shutdown |
 
-GET supports `?priority=interactive`, `normal`, or `bulk`. Batch GET defaults to input order; `?ordered=false` permits completion order. The [binary protocol specification](PROTOCOL.md) includes layouts and failure semantics. Batch PUT allows partial success; previously committed items survive a malformed suffix. Clients must consume responses while streaming large requests to avoid transport backpressure deadlocks.
+GET supports `?priority=interactive`, `normal`, or `bulk`. Batch GET defaults to input order; `?ordered=false` permits completion order. The [binary protocol specification](PROTOCOL.md) includes layouts and failure semantics. Batch PUT allows partial success; previously committed items survive a malformed suffix. Batch DELETE is ordered, bounded by `resources.max_batch_items`, and uses per-item durable results without a cross-item transaction. It requires a v2 or later store and the configured service administrator credential. A retry after an unknown outcome can delete a concurrent re-upload, so retain/overwrite coordination belongs to the caller. Clients must consume responses while streaming large requests to avoid transport backpressure deadlocks.
+
+Use the service administrator token in `SKERRY_TOKEN` and run `skerry batch-delete <digest> <digest> --connect <url>`. The command reports each acknowledged digest and exits with an error on an incomplete or failed batch.
 
 ## Dashboard and cache
 
@@ -138,6 +141,7 @@ All fields have defaults:
 | `resources.max_inflight_read_mib` | 256 | Allocated read buffers, including retained response references |
 | `resources.max_open_segments` | 256 | Cached segment reader handles; writer/index handles are additional |
 | `resources.max_requests` | 128 | HTTP admissions and coordinator request permits |
+| `resources.read_reserved_requests` | 0 | Shared request slots withheld from writes so reads can enter during write saturation; must be below `max_requests` |
 | `resources.max_batch_items` | 4096 | Frames per batch request |
 | `resources.max_inflight_per_batch` | 32 | Concurrent batch items |
 | `resources.admission_timeout_ms` | 5000 | Maximum wait for request capacity |
@@ -156,7 +160,11 @@ Buffered objects must fit a segment with framing overhead; large streaming objec
 
 ### Read scheduling metrics
 
-The existing `queue_wait_ms` counter sums queue delays from both the read scheduler and the write lanes. In `/v1/status`, `read_dequeue_wait_ms` measures time before the dispatcher takes a request and `read_worker_wait_ms` measures time waiting for read-worker slots. Both are summed per object. The `read_lookup_dispatch_ms` and `read_snapshot_wait_ms` counters are summed per scheduler batch. They measure blocking-pool dispatch and acquiring the published index snapshot, respectively. The same timers appear as cumulative seconds in `/v1/metrics`. Cache hits bypass this scheduler.
+The existing `queue_wait_ms` counter retains its historical meaning: it sums queue delay from logical read entry through worker dispatch, plus writer-lane queue delay. In `/v1/status`, `read_admission_wait_ms` separates the read time spent acquiring shared request capacity and the admission lock. `read_dequeue_wait_ms` now begins only after the request is actually enqueued and ends when the dispatcher takes it; `read_worker_wait_ms` measures waiting for a read-worker slot. These timers are summed per object. The `read_lookup_dispatch_ms` and `read_snapshot_wait_ms` counters are summed per scheduler batch. They measure blocking-pool dispatch and acquiring the published index snapshot, respectively. The same timers appear as cumulative seconds in `/v1/metrics`. Cache hits bypass this scheduler.
+
+Set `resources.read_reserved_requests` when mixed read/write measurements show admission contention. With `read_reserved_requests = 16` and `max_requests = 128`, writes can use up to 112 slots, leaving 16 for reads and other non-write requests. The default `0` preserves the shared-pool behavior.
+
+For a large index with frequent point reads and duplicate PUTs, tune `cache.index_mib` independently of the payload cache. Fjall's block cache can retain index data and Bloom filters above the operating system's page cache. Compare lookup and admission time under the same workload after warming the larger cache, and track resident memory and disk traffic. Duplicate PUTs can take index and writer-lane time even when durable append and sync counters stay flat.
 
 ## Verification, recovery, and imports
 

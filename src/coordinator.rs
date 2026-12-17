@@ -125,6 +125,8 @@ pub struct IoStatus {
     #[serde(default)]
     pub read_dequeue_wait_ms: f64,
     #[serde(default)]
+    pub read_admission_wait_ms: f64,
+    #[serde(default)]
     pub read_lookup_dispatch_ms: f64,
     #[serde(default)]
     pub read_snapshot_wait_ms: f64,
@@ -180,6 +182,7 @@ struct Counters {
     index_lookup_us: AtomicU64,
     queue_wait_us: AtomicU64,
     read_dequeue_wait_us: AtomicU64,
+    read_admission_wait_us: AtomicU64,
     read_lookup_dispatch_us: AtomicU64,
     read_snapshot_wait_us: AtomicU64,
     read_worker_wait_us: AtomicU64,
@@ -241,6 +244,8 @@ impl Counters {
             index_lookup_ms: self.index_lookup_us.load(Ordering::Relaxed) as f64 / 1000.,
             queue_wait_ms: self.queue_wait_us.load(Ordering::Relaxed) as f64 / 1000.,
             read_dequeue_wait_ms: self.read_dequeue_wait_us.load(Ordering::Relaxed) as f64 / 1000.,
+            read_admission_wait_ms: self.read_admission_wait_us.load(Ordering::Relaxed) as f64
+                / 1000.,
             read_lookup_dispatch_ms: self.read_lookup_dispatch_us.load(Ordering::Relaxed) as f64
                 / 1000.,
             read_snapshot_wait_ms: self.read_snapshot_wait_us.load(Ordering::Relaxed) as f64
@@ -284,6 +289,7 @@ struct WriteRequest {
     response: oneshot::Sender<std::result::Result<PutResult, WriteFailure>>,
     _permit: OwnedSemaphorePermit,
     _request: OwnedSemaphorePermit,
+    _write_request: OwnedSemaphorePermit,
     ticket: writers::WriteTicket,
 }
 enum WriteMessage {
@@ -292,6 +298,7 @@ enum WriteMessage {
         hash: Hash,
         response: oneshot::Sender<std::result::Result<DeleteResult, String>>,
         _request: OwnedSemaphorePermit,
+        _write_request: OwnedSemaphorePermit,
         ticket: writers::WriteTicket,
     },
     Stream {
@@ -301,6 +308,7 @@ enum WriteMessage {
         _slot: OwnedSemaphorePermit,
         _gate: OwnedSemaphorePermit,
         _request: OwnedSemaphorePermit,
+        _write_request: OwnedSemaphorePermit,
         ticket: writers::WriteTicket,
     },
     Shutdown(oneshot::Sender<std::result::Result<(), String>>),
@@ -309,7 +317,12 @@ struct ReadRequest {
     hash: Hash,
     epoch: u64,
     priority: Priority,
+    // Retained for the historical aggregate queue_wait metric, which measures
+    // from API entry through worker dispatch.
     submitted: Instant,
+    // Starts the scheduler-only dequeue measurement after global admission and
+    // the admission lock have completed.
+    enqueued: Instant,
 }
 
 enum ShutdownState {
@@ -335,6 +348,7 @@ pub struct Coordinator {
     write_budget: Arc<Semaphore>,
     writer_state: Arc<writers::WriterState>,
     requests: Arc<Semaphore>,
+    write_requests: Arc<Semaphore>,
     stream_finalize_gate: Arc<Semaphore>,
     stream_read_gate: Arc<Semaphore>,
     waiters: Waiters,
@@ -436,6 +450,9 @@ impl Coordinator {
             read_budget,
             write_budget: Arc::new(Semaphore::new(config.writes.max_pending_mib * 1024 * 1024)),
             requests: Arc::new(Semaphore::new(config.resources.max_requests)),
+            write_requests: Arc::new(Semaphore::new(
+                config.resources.max_requests - config.resources.read_reserved_requests,
+            )),
             stream_finalize_gate: Arc::new(Semaphore::new(config.streaming.max_uploads)),
             stream_read_gate: Arc::new(Semaphore::new(config.streaming.max_reads)),
             config,
@@ -551,6 +568,19 @@ impl Coordinator {
         .await
         .map_err(|_| ResourceExhausted)??)
     }
+    async fn write_request_permits(&self) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        tokio::time::timeout(
+            Duration::from_millis(self.config.resources.admission_timeout_ms),
+            async {
+                let write = self.write_requests.clone().acquire_owned().await?;
+                let request = self.requests.clone().acquire_owned().await?;
+                Ok::<_, tokio::sync::AcquireError>((write, request))
+            },
+        )
+        .await
+        .map_err(|_| ResourceExhausted)?
+        .map_err(anyhow::Error::from)
+    }
     pub(crate) fn stream_read_started(&self) {
         self.counters.reads.fetch_add(1, Ordering::Relaxed);
         self.counters.inflight_reads.fetch_add(1, Ordering::Relaxed);
@@ -612,21 +642,16 @@ impl Coordinator {
     ) -> Result<PutResult> {
         let started = Instant::now();
         let gate = self.stream_finalize_gate.clone().acquire_owned().await?;
-        let request = tokio::time::timeout(
-            Duration::from_millis(self.config.resources.admission_timeout_ms),
-            self.requests.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| ResourceExhausted)??;
+        let (write_request, request) = self.write_request_permits().await?;
         {
             let _guard = self.admission.lock().await;
             ensure!(self.is_ready(), "service is not accepting writes");
         }
         // Bulk checksum/footer/sync work must not occupy an append lane or the
         // global admission lock. Its blocking worker owns every transfer permit.
-        let (upload, gate, slot, request) = tokio::task::spawn_blocking(move || {
+        let (upload, gate, slot, request, write_request) = tokio::task::spawn_blocking(move || {
             let prepared = upload.prepare_finish();
-            prepared.map(|upload| (upload, gate, slot, request))
+            prepared.map(|upload| (upload, gate, slot, request, write_request))
         })
         .await??;
         ensure!(
@@ -641,14 +666,14 @@ impl Coordinator {
                 let _ = release.await;
             }
         }
+        let channel = self
+            .write_tx
+            .reserve()
+            .await
+            .map_err(|_| anyhow!("writer stopped"))?;
         let response = {
             let _guard = self.admission.lock().await;
             ensure!(self.is_ready(), "service is not accepting writes");
-            let channel = self
-                .write_tx
-                .reserve()
-                .await
-                .map_err(|_| anyhow!("writer stopped"))?;
             let (response, wait) = oneshot::channel();
             // A prepared file consumes no queued payload RAM, but retains a
             // global request slot and its transfer/finalization permits.
@@ -660,6 +685,7 @@ impl Coordinator {
                 _slot: slot,
                 _gate: gate,
                 _request: request,
+                _write_request: write_request,
                 ticket,
             });
             wait
@@ -675,12 +701,7 @@ impl Coordinator {
             bytes.len() <= self.config.max_object_bytes(),
             "object too large"
         );
-        let request = tokio::time::timeout(
-            Duration::from_millis(self.config.resources.admission_timeout_ms),
-            self.requests.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| ResourceExhausted)??;
+        let (write_request, request) = self.write_request_permits().await?;
         let permit = tokio::time::timeout(
             Duration::from_millis(self.config.resources.admission_timeout_ms),
             self.write_budget
@@ -691,18 +712,19 @@ impl Coordinator {
         .map_err(|_| ResourceExhausted)??;
         let store = self.store.clone();
         let probe_epoch = self.read_epoch.load(Ordering::Acquire);
-        let (payload, duplicate, request, permit) = tokio::task::spawn_blocking(move || {
-            // A cancelled caller cannot release the bytes/request while hashing.
-            let payload = store.prepare_put(bytes);
-            // The healthy publication gate certifies this mapping. Admission
-            // below still checks shard work and the deletion epoch before ack.
-            let duplicate = payload.as_ref().map_or_else(
-                |_| Ok(None),
-                |payload| store.committed_prepared_duplicate(payload),
-            );
-            (payload, duplicate, request, permit)
-        })
-        .await?;
+        let (payload, duplicate, request, write_request, permit) =
+            tokio::task::spawn_blocking(move || {
+                // A cancelled caller cannot release the bytes/request while hashing.
+                let payload = store.prepare_put(bytes);
+                // The healthy publication gate certifies this mapping. Admission
+                // below still checks shard work and the deletion epoch before ack.
+                let duplicate = payload.as_ref().map_or_else(
+                    |_| Ok(None),
+                    |payload| store.committed_prepared_duplicate(payload),
+                );
+                (payload, duplicate, request, write_request, permit)
+            })
+            .await?;
         let payload = payload?;
         let duplicate = duplicate?;
         #[cfg(test)]
@@ -713,7 +735,7 @@ impl Coordinator {
                 let _ = release.await;
             }
         }
-        let response = {
+        {
             let _guard = self.admission.lock().await;
             ensure!(
                 self.accepting.load(Ordering::Acquire),
@@ -742,12 +764,26 @@ impl Coordinator {
                 self.counters.latency(start);
                 return Ok(result);
             }
+        }
+        // A full write queue must not keep the shared admission lock: reads
+        // only need that lock long enough to observe readiness and enqueue.
+        // Duplicates returned above retain their historical fast path.
+        let slot = self
+            .write_tx
+            .reserve()
+            .await
+            .map_err(|_| anyhow!("writer stopped"))?;
+        let response = {
+            let _guard = self.admission.lock().await;
+            ensure!(
+                self.accepting.load(Ordering::Acquire),
+                "service shutting down"
+            );
+            ensure!(
+                !self.counters.faulted.load(Ordering::Acquire),
+                "writer faulted; restart and recover before writing"
+            );
             let (tx, rx) = oneshot::channel();
-            let slot = self
-                .write_tx
-                .reserve()
-                .await
-                .map_err(|_| anyhow!("writer stopped"))?;
             let ticket = self
                 .writer_state
                 .ticket(payload.hash(), payload.len(), start);
@@ -756,6 +792,7 @@ impl Coordinator {
                 response: tx,
                 _permit: permit,
                 _request: request,
+                _write_request: write_request,
                 ticket,
             }));
             rx
@@ -769,7 +806,12 @@ impl Coordinator {
     }
     pub async fn delete(&self, hash: Hash) -> Result<DeleteResult> {
         let started = Instant::now();
-        let request = self.requests.clone().acquire_owned().await?;
+        let (write_request, request) = self.write_request_permits().await?;
+        let slot = self
+            .write_tx
+            .reserve()
+            .await
+            .map_err(|_| anyhow!("writer stopped"))?;
         let receiver = {
             let _admission = self.admission.lock().await;
             ensure!(
@@ -780,17 +822,13 @@ impl Coordinator {
                 !self.counters.faulted.load(Ordering::Acquire),
                 "writer faulted"
             );
-            let slot = self
-                .write_tx
-                .reserve()
-                .await
-                .map_err(|_| anyhow!("writer stopped"))?;
             let (tx, rx) = oneshot::channel();
             let ticket = self.writer_state.delete_ticket(hash, started);
             slot.send(WriteMessage::Delete {
                 hash,
                 response: tx,
                 _request: request,
+                _write_request: write_request,
                 ticket,
             });
             rx
@@ -906,6 +944,7 @@ impl Coordinator {
                         epoch,
                         priority,
                         submitted: start,
+                        enqueued: Instant::now(),
                     })
                     .is_err()
                 {
@@ -916,6 +955,9 @@ impl Coordinator {
             }
             rx
         };
+        self.counters
+            .read_admission_wait_us
+            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         drop(admission);
         let result = rx
             .await
@@ -1203,6 +1245,10 @@ impl Coordinator {
                 io.read_dequeue_wait_ms / 1000.,
             ),
             (
+                "read_admission_wait_seconds_total",
+                io.read_admission_wait_ms / 1000.,
+            ),
+            (
                 "read_lookup_dispatch_seconds_total",
                 io.read_lookup_dispatch_ms / 1000.,
             ),
@@ -1293,7 +1339,7 @@ async fn read_loop(
         counters.read_dequeue_wait_us.fetch_add(
             batch
                 .iter()
-                .map(|r| dequeued.duration_since(r.submitted).as_micros() as u64)
+                .map(|r| dequeued.duration_since(r.enqueued).as_micros() as u64)
                 .sum(),
             Ordering::Relaxed,
         );
@@ -1455,6 +1501,43 @@ fn complete(waiters: &Waiters, key: ReadKey, result: SharedResult) {
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reserved_read_admission_progresses_while_write_slot_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.root = root.path().into();
+        config.resources.max_requests = 2;
+        config.resources.read_reserved_requests = 1;
+        let store = Coordinator::open(config).await.unwrap();
+        let read_hash = store
+            .put(Bytes::from_static(b"readable while write admitted"))
+            .await
+            .unwrap()
+            .hash;
+
+        let (ready, ready_wait) = oneshot::channel();
+        let (release, release_wait) = oneshot::channel();
+        *store.put_probe_hook.lock() = Some((ready, release_wait));
+        let blocked_write = {
+            let store = store.clone();
+            tokio::spawn(async move { store.put(Bytes::from_static(b"held write permit")).await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), ready_wait)
+            .await
+            .unwrap()
+            .unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(1), store.get(read_hash))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.as_ref(), b"readable while write admitted");
+        release.send(()).unwrap();
+        blocked_write.await.unwrap().unwrap();
+        store.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn cancelling_prepared_stream_before_admission_cleans_file_and_permits() {
         fn segment_files(root: &std::path::Path) -> std::collections::HashSet<std::path::PathBuf> {
@@ -1624,12 +1707,14 @@ mod cancellation_tests {
                     });
                     wait_started.await.unwrap();
                     let request = store.requests.clone().acquire_owned().await.unwrap();
+                    let write_request = store.write_requests.clone().acquire_owned().await.unwrap();
                     let message = if delete {
                         let (response, _wait) = oneshot::channel();
                         WriteMessage::Delete {
                             hash,
                             response,
                             _request: request,
+                            _write_request: write_request,
                             ticket: store.writer_state.delete_ticket(hash, Instant::now()),
                         }
                     } else {
@@ -1646,6 +1731,7 @@ mod cancellation_tests {
                             response,
                             _permit: permit,
                             _request: request,
+                            _write_request: write_request,
                             ticket: store.writer_state.ticket(hash, bytes.len(), Instant::now()),
                         })
                     };
@@ -1774,6 +1860,7 @@ mod cancellation_tests {
             response: tx,
             _permit: permit,
             _request: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+            _write_request: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
             ticket: store.writer_state.ticket(
                 *blake3::hash(b"rejected").as_bytes(),
                 8,

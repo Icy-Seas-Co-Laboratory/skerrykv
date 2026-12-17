@@ -1,6 +1,11 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use skerrykv::{config::Config, engine::Store};
+use futures_util::StreamExt;
+use skerrykv::{
+    config::Config,
+    engine::Store,
+    server::{self, Frame},
+};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -98,6 +103,18 @@ enum Command {
     /// Delete an object using the service administrator credential.
     Delete {
         hash: String,
+        #[arg(
+            long = "connect",
+            alias = "url",
+            default_value = "http://127.0.0.1:7788"
+        )]
+        connect: String,
+    },
+    /// Delete multiple objects using the service administrator credential.
+    BatchDelete {
+        /// One or more 64-character BLAKE3 hex digests.
+        #[arg(required = true)]
+        hashes: Vec<String>,
         #[arg(
             long = "connect",
             alias = "url",
@@ -304,6 +321,7 @@ async fn main() -> Result<()> {
             .await?;
             println!("Delete acknowledged");
         }
+        Command::BatchDelete { hashes, connect } => batch_delete(&connect, &hashes).await?,
         Command::Gc { force, connect } => {
             let path = if force {
                 "/v1/admin/gc?force=true"
@@ -580,6 +598,197 @@ fn absolute_parent(path: &Path) -> Result<PathBuf> {
 fn token() -> Option<String> {
     std::env::var("SKERRY_TOKEN").ok()
 }
+
+const BATCH_TERMINAL_ERROR: u8 = 255;
+
+fn parse_digest(value: &str) -> Result<[u8; 32]> {
+    let mut digest = [0u8; 32];
+    if value.len() != 64 || hex::decode_to_slice(value, &mut digest).is_err() {
+        bail!("expected a 64-character BLAKE3 hex digest")
+    }
+    Ok(digest)
+}
+
+fn batch_delete_request(hashes: &[[u8; 32]]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(hashes.len() * (4 + server::FRAME_HEADER_LEN));
+    for (ordinal, hash) in hashes.iter().enumerate() {
+        body.extend_from_slice(&server::encode_frame(&Frame {
+            kind: server::REQUEST_DELETE,
+            status: 0,
+            ordinal: ordinal as u64,
+            hash: *hash,
+            payload: Default::default(),
+        }));
+    }
+    body
+}
+
+struct BatchDeleteResponse {
+    outcomes: Vec<u8>,
+    terminal: Option<u8>,
+}
+
+fn batch_delete_response(hashes: &[[u8; 32]], body: &[u8]) -> Result<BatchDeleteResponse> {
+    let mut offset = 0;
+    let mut outcomes = Vec::with_capacity(hashes.len());
+    let mut terminal = None;
+    while offset < body.len() {
+        if body.len() - offset < 4 {
+            bail!("truncated batch-delete response frame length")
+        }
+        let frame_len = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap()) as usize;
+        if frame_len != server::FRAME_HEADER_LEN || body.len() - offset < 4 + frame_len {
+            bail!("invalid batch-delete response frame length")
+        }
+        let frame = &body[offset + 4..offset + 4 + frame_len];
+        offset += 4 + frame_len;
+        if &frame[..4] != b"SKB1" || frame[6..8] != [0, 0] {
+            bail!("invalid batch-delete response frame header")
+        }
+        let ordinal = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+        let hash: [u8; 32] = frame[16..48].try_into().unwrap();
+        let payload_len = u64::from_le_bytes(frame[48..56].try_into().unwrap());
+        if payload_len != 0 {
+            bail!("batch-delete response unexpectedly contains a payload")
+        }
+        match frame[4] {
+            BATCH_TERMINAL_ERROR => {
+                if terminal.replace(frame[5]).is_some()
+                    || ordinal != u64::MAX
+                    || hash != [0; 32]
+                    || !matches!(frame[5], 3 | 5)
+                    || offset != body.len()
+                {
+                    bail!("invalid batch-delete terminal response")
+                }
+            }
+            kind if kind == server::RESULT_DELETE => {
+                if terminal.is_some() {
+                    bail!("batch-delete result followed terminal response")
+                }
+                let ordinal = usize::try_from(ordinal)
+                    .map_err(|_| anyhow::anyhow!("invalid batch-delete response ordinal"))?;
+                if ordinal != outcomes.len() || ordinal >= hashes.len() || hash != hashes[ordinal] {
+                    bail!("unexpected batch-delete response result")
+                }
+                if !matches!(frame[5], 0 | 1 | 5 | 6) {
+                    bail!("invalid batch-delete result status")
+                }
+                outcomes.push(frame[5]);
+            }
+            _ => bail!("unexpected batch-delete response frame kind"),
+        }
+    }
+    Ok(BatchDeleteResponse { outcomes, terminal })
+}
+
+fn print_batch_delete_outcomes(hashes: &[[u8; 32]], outcomes: &[u8]) {
+    for (hash, status) in hashes.iter().zip(outcomes) {
+        match status {
+            0 => println!("{} deleted", hex::encode(hash)),
+            1 => println!("{} already absent", hex::encode(hash)),
+            5 => println!("{} failed: resource exhausted", hex::encode(hash)),
+            6 => println!("{} failed", hex::encode(hash)),
+            _ => unreachable!("validated batch-delete status"),
+        }
+    }
+}
+
+fn report_batch_delete_response(hashes: &[[u8; 32]], response: BatchDeleteResponse) -> Result<()> {
+    print_batch_delete_outcomes(hashes, &response.outcomes);
+    let missing = hashes.len() - response.outcomes.len();
+    if missing != 0 {
+        let detail = response
+            .terminal
+            .map(|status| format!(" after terminal status {status}"))
+            .unwrap_or_default();
+        bail!("batch-delete outcome is unknown for {missing} object(s){detail}")
+    }
+    if let Some(status) = response.terminal {
+        bail!("batch-delete terminated with status {status}")
+    }
+    let failures = response
+        .outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, 5 | 6))
+        .count();
+    if failures != 0 {
+        bail!("batch-delete failed for {failures} object(s)")
+    }
+    let deleted = response
+        .outcomes
+        .iter()
+        .filter(|outcome| **outcome == 0)
+        .count();
+    println!("Deleted: {deleted}");
+    println!("Already absent: {}", hashes.len() - deleted);
+    Ok(())
+}
+
+async fn batch_delete(connect: &str, hashes: &[String]) -> Result<()> {
+    // Validate the complete request before any network side effect.
+    let hashes: Vec<_> = hashes
+        .iter()
+        .map(|hash| parse_digest(hash))
+        .collect::<Result<_>>()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3600))
+        .build()?;
+    let mut request = client
+        .post(format!(
+            "{}/v1/objects/batch-delete",
+            connect.trim_end_matches('/')
+        ))
+        .header(reqwest::header::CONTENT_TYPE, server::BATCH_MEDIA_TYPE)
+        .body(batch_delete_request(&hashes));
+    if let Some(auth_token) = token() {
+        request = request.bearer_auth(auth_token);
+    }
+    let response = request.send().await.context("connecting to SkerryKV")?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("service returned {status}: {}", response.text().await?)
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    if content_type != Some(server::BATCH_MEDIA_TYPE) {
+        bail!("unexpected batch-delete response content type")
+    }
+    let max_response_bytes = (hashes.len() + 1)
+        .checked_mul(4 + server::FRAME_HEADER_LEN)
+        .context("too many batch-delete hashes")?;
+    if response
+        .content_length()
+        .is_some_and(|length| length as usize > max_response_bytes)
+    {
+        bail!("batch-delete response exceeds expected size")
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                let frame_bytes = 4 + server::FRAME_HEADER_LEN;
+                let complete_prefix = body.len() / frame_bytes * frame_bytes;
+                if let Ok(partial) = batch_delete_response(&hashes, &body[..complete_prefix]) {
+                    print_batch_delete_outcomes(&hashes, &partial.outcomes);
+                }
+                return Err(error).context(
+                    "batch-delete response interrupted; outcomes without a validated result are unknown",
+                );
+            }
+        };
+        if body.len().saturating_add(chunk.len()) > max_response_bytes {
+            bail!("batch-delete response exceeds expected size")
+        }
+        body.extend_from_slice(&chunk);
+    }
+    report_batch_delete_response(&hashes, batch_delete_response(&hashes, &body)?)
+}
+
 fn local_url(listen: &str) -> String {
     let (host, port) = listen.rsplit_once(':').unwrap_or((listen, "7788"));
     let host = host.trim_matches(['[', ']']);
@@ -699,5 +908,48 @@ mod maintenance_cli_tests {
                 .command,
             Command::Vacuum { dry_run: true, .. }
         ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "skerry",
+                "batch-delete",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ])
+            .unwrap()
+            .command,
+            Command::BatchDelete { .. }
+        ));
+    }
+
+    #[test]
+    fn batch_delete_wire_format_and_response_validation() {
+        let hashes = [[1; 32], [2; 32]];
+        let request = batch_delete_request(&hashes);
+        assert_eq!(request.len(), 2 * (4 + server::FRAME_HEADER_LEN));
+        assert_eq!(request[8], server::REQUEST_DELETE);
+        assert_eq!(&request[20..52], &hashes[0]);
+
+        let mut response = Vec::new();
+        for (ordinal, (hash, status)) in hashes.iter().zip([0, 1]).enumerate() {
+            response.extend_from_slice(&server::encode_frame(&Frame {
+                kind: server::RESULT_DELETE,
+                status,
+                ordinal: ordinal as u64,
+                hash: *hash,
+                payload: Default::default(),
+            }));
+        }
+        let parsed = batch_delete_response(&hashes, &response).unwrap();
+        assert_eq!(parsed.outcomes, [0, 1]);
+        assert_eq!(parsed.terminal, None);
+
+        response.extend_from_slice(&server::encode_frame(&Frame {
+            kind: BATCH_TERMINAL_ERROR,
+            status: 3,
+            ordinal: u64::MAX,
+            hash: [0; 32],
+            payload: Default::default(),
+        }));
+        let parsed = batch_delete_response(&hashes, &response).unwrap();
+        assert_eq!(parsed.terminal, Some(3));
     }
 }

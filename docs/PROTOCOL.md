@@ -60,7 +60,8 @@ non-loopback admin listener requires `SKERRY_TOKEN`.
 
 ## Batch framing
 
-`POST /objects/batch-put` and `POST /objects/batch-get` use
+`POST /objects/batch-put`, `POST /objects/batch-get`, and
+`POST /objects/batch-delete` use
 `Content-Type: application/vnd.skerry.batch-v1` for request and response.
 HTTP transfer chunks have no protocol significance. The following fields use
 little-endian integer encoding and no implicit padding:
@@ -79,10 +80,10 @@ little-endian integer encoding and no implicit padding:
 
 The fixed header after the prefix is 56 bytes. Frame length must equal
 `56 + payload_length`. Its maximum is `56 + max_object_bytes`; the server rejects
-lengths before allocating payload buffers. GET request frames always have frame
-length 56 and payload length zero. PUT requests must have an all-zero digest;
-the service computes and returns the canonical identity. Empty payloads are valid.
-Request status and flags must be zero. Ordinals are client-selected correlation
+lengths before allocating payload buffers. GET and DELETE request frames always
+have frame length 56 and payload length zero. PUT requests must have an all-zero
+digest; the service computes and returns the canonical identity. Empty payloads
+are valid. Request status and flags must be zero. Ordinals are client-selected correlation
 identifiers, preferably unique within a batch; `2^64-1` is reserved for terminal
 stream errors. Response ordering means original input order, not numeric sorting
 of ordinals.
@@ -91,8 +92,10 @@ of ordinals.
 | --- | --- | --- |
 | PUT request | 1 | Ordinal, zero digest, payload |
 | GET request | 2 | Ordinal, requested digest, no payload |
+| DELETE request | 3 | Ordinal, requested digest, no payload |
 | PUT result | 129 | Ordinal, canonical digest on success, no payload |
 | GET result | 130 | Ordinal, requested digest, payload on success |
+| DELETE result | 131 | Ordinal, requested digest, no payload |
 | Terminal stream error | 255 | Reserved ordinal, zero digest, no payload |
 
 | Status | Value |
@@ -106,9 +109,11 @@ of ordinals.
 | Storage/write failure | 6 |
 | Shutting down (reserved) | 7 |
 
-The PUT-result failure digest is zero. GET errors retain the requested digest.
-Status 2 reports retrieval failure conservatively; detailed storage diagnostics
-are in server logs. No internal error messages are embedded in binary payloads.
+The PUT-result failure digest is zero. GET and DELETE results retain the
+requested digest. Status 1 means absent for GET and already absent, therefore
+at the requested delete state, for DELETE. Status 2 reports retrieval failure
+conservatively; detailed storage diagnostics are in server logs. No internal
+error messages are embedded in binary payloads.
 
 Request EOF at a frame boundary ends input. Response EOF ends output; a transport
 failure or missing response leaves that item's outcome unknown. Retrying PUT is
@@ -141,6 +146,21 @@ into a combined frame buffer. Reader memory remains charged while a response
 holds the payload. On malformed input, already accepted reads finish before the
 terminal error frame. Single and batch GET accept
 `priority=interactive|normal|bulk` (normal by default).
+
+Batch DELETE requires an explicitly configured `SKERRY_TOKEN` service
+administrator credential, even on loopback. MCP scoped credentials cannot
+authorize it. It requires a v2 or later store and returns HTTP 409 for a v1
+store with the same offline-upgrade guidance as single-object DELETE. It emits
+ordered, per-item durable results and processes one deletion at a time, bounded
+by `resources.max_batch_items`. Status 0 means the object was deleted and
+status 1 means it was already absent. A resource failure emits status 5 and a
+storage failure emits status 6 for that item; either stops the stream. A
+malformed suffix or item-count limit preserves earlier durable results and
+normally emits a terminal status 3 or 5 frame, respectively. There is no grouped
+journal transaction across items. A missing response leaves that item's outcome
+unknown. Retrying a delete can delete an object that a concurrent writer
+re-uploaded, so clients needing conditional retention must coordinate with
+writers outside this endpoint.
 
 Clients streaming request bodies should concurrently consume the response body;
 otherwise transport flow control may stall both peers. A client may also submit

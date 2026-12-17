@@ -558,6 +558,7 @@ async fn run_control(
             hash,
             response,
             _request,
+            _write_request,
             mut ticket,
         } => {
             ticket.start();
@@ -570,12 +571,12 @@ async fn run_control(
                     store.delete(&hash)
                 };
                 let faulted = store.write_faulted();
-                (result, faulted, response, _request, ticket)
+                (result, faulted, response, _request, _write_request, ticket)
             })
             .await;
             state.batch_finished(lane, start.elapsed());
             match completed {
-                Ok((result, faulted, response, _request, _ticket)) => {
+                Ok((result, faulted, response, _request, _write_request, _ticket)) => {
                     if faulted {
                         counters.faulted.store(true, Ordering::Release);
                     }
@@ -609,6 +610,7 @@ async fn run_control(
             _slot,
             _gate,
             _request,
+            _write_request,
             mut ticket,
         } => {
             ticket.start();
@@ -622,12 +624,30 @@ async fn run_control(
                     upload.finish()
                 };
                 let faulted = db.write_faulted();
-                (result, faulted, response, _slot, _gate, _request, ticket)
+                (
+                    result,
+                    faulted,
+                    response,
+                    _slot,
+                    _gate,
+                    _request,
+                    _write_request,
+                    ticket,
+                )
             })
             .await;
             state.batch_finished(lane, start.elapsed());
             match completed {
-                Ok((result, faulted, response, _slot, _gate, _request, _ticket)) => {
+                Ok((
+                    result,
+                    faulted,
+                    response,
+                    _slot,
+                    _gate,
+                    _request,
+                    _write_request,
+                    _ticket,
+                )) => {
                     if faulted {
                         counters.faulted.store(true, Ordering::Release);
                     }
@@ -689,6 +709,7 @@ mod tests {
             .await
             .unwrap();
         let _request = store.requests.clone().acquire_owned().await.unwrap();
+        let _write_request = store.write_requests.clone().acquire_owned().await.unwrap();
         let ticket = store
             .writer_state
             .ticket(payload.hash(), payload.len(), Instant::now());
@@ -698,17 +719,20 @@ mod tests {
             response,
             _permit,
             _request,
+            _write_request,
             ticket,
         })
     }
     async fn delete_request(store: &Arc<Coordinator>, hash: Hash) -> WriteMessage {
         let _request = store.requests.clone().acquire_owned().await.unwrap();
+        let _write_request = store.write_requests.clone().acquire_owned().await.unwrap();
         let ticket = store.writer_state.delete_ticket(hash, Instant::now());
         let (response, _receiver) = oneshot::channel();
         WriteMessage::Delete {
             hash,
             response,
             _request,
+            _write_request,
             ticket,
         }
     }
@@ -819,6 +843,7 @@ mod tests {
             .unwrap();
         let _slot = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
         let _request = store.requests.clone().acquire_owned().await.unwrap();
+        let _write_request = store.write_requests.clone().acquire_owned().await.unwrap();
         let ticket = store.writer_state.ticket(hash, 0, Instant::now());
         let (response, completed) = oneshot::channel();
         let stream = WriteMessage::Stream {
@@ -828,6 +853,7 @@ mod tests {
             _slot,
             _gate,
             _request,
+            _write_request,
             ticket,
         };
         let put = put_request(&store, bytes.clone()).await;

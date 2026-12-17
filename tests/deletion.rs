@@ -1,18 +1,63 @@
 use axum::{
-    body::Body,
-    http::{Request, StatusCode},
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
 };
 use bytes::Bytes;
 use skerrykv::{
     config::Config,
     coordinator::Coordinator,
     engine::{self, Store},
-    server,
+    mcp::Credentials,
+    server::{self, BATCH_MEDIA_TYPE, Frame, REQUEST_DELETE, RESULT_DELETE, encode_frame},
 };
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
+
+fn parse_frames(mut data: &[u8]) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    while !data.is_empty() {
+        let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+        assert!(len >= server::FRAME_HEADER_LEN && data.len() >= len + 4);
+        assert_eq!(&data[4..8], b"SKB1");
+        frames.push(Frame {
+            kind: data[8],
+            status: data[9],
+            ordinal: u64::from_le_bytes(data[12..20].try_into().unwrap()),
+            hash: data[20..52].try_into().unwrap(),
+            payload: Bytes::copy_from_slice(&data[60..4 + len]),
+        });
+        data = &data[4 + len..];
+    }
+    frames
+}
+
+fn batch_delete_request(input: Vec<u8>) -> Request<Body> {
+    Request::post("/v1/objects/batch-delete")
+        .header(header::CONTENT_TYPE, BATCH_MEDIA_TYPE)
+        .body(Body::from(input))
+        .unwrap()
+}
+
+fn authorized_batch_delete_request(input: Vec<u8>) -> Request<Body> {
+    let mut request = batch_delete_request(input);
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer administrator".parse().unwrap(),
+    );
+    request
+}
+
+fn delete_frame(ordinal: u64, hash: [u8; 32]) -> Bytes {
+    encode_frame(&Frame {
+        kind: REQUEST_DELETE,
+        status: 0,
+        ordinal,
+        hash,
+        payload: Bytes::new(),
+    })
+}
 
 fn config(dir: &TempDir) -> Config {
     let mut c = Config::default();
@@ -156,6 +201,211 @@ async fn cached_delete_is_visible_to_get_and_head_and_reput() {
     let restored = coordinator.put(payload.clone()).await.unwrap();
     assert_eq!(restored.hash, hash);
     assert_eq!(coordinator.get(hash).await.unwrap().unwrap(), payload);
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_delete_requires_administrator_credential() {
+    let dir = TempDir::new().unwrap();
+    let c = config(&dir);
+    let coordinator = Coordinator::open(c).await.unwrap();
+    let object = coordinator
+        .put(Bytes::from_static(b"protected batch delete"))
+        .await
+        .unwrap();
+    let app = server::router_with_mcp_credentials(
+        coordinator.clone(),
+        CancellationToken::new(),
+        Credentials {
+            service: Some("administrator".into()),
+            read: Some("reader".into()),
+            write: Some("writer".into()),
+            maintenance: Some("maintainer".into()),
+            gateway: None,
+        },
+    )
+    .unwrap();
+
+    for token in [None, Some("reader"), Some("writer"), Some("maintainer")] {
+        let mut request = batch_delete_request(delete_frame(7, object.hash).to_vec());
+        if let Some(token) = token {
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+        }
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(coordinator.exists(object.hash).await.unwrap());
+    }
+
+    let response = app
+        .oneshot({
+            let mut request = batch_delete_request(delete_frame(7, object.hash).to_vec());
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                "Bearer administrator".parse().unwrap(),
+            );
+            request
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frames = parse_frames(&to_bytes(response.into_body(), 4096).await.unwrap());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, RESULT_DELETE);
+    assert_eq!(frames[0].status, 0);
+    assert_eq!(frames[0].ordinal, 7);
+    assert_eq!(frames[0].hash, object.hash);
+    assert!(!coordinator.exists(object.hash).await.unwrap());
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_delete_is_ordered_idempotent_and_durable_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let c = config(&dir);
+    let coordinator = Coordinator::open(c.clone()).await.unwrap();
+    let first = coordinator
+        .put(Bytes::from_static(b"first batch object"))
+        .await
+        .unwrap()
+        .hash;
+    let second = coordinator
+        .put(Bytes::from_static(b"second batch object"))
+        .await
+        .unwrap()
+        .hash;
+    let absent = *blake3::hash(b"not stored").as_bytes();
+    let app = server::router_with_mcp_credentials(
+        coordinator.clone(),
+        CancellationToken::new(),
+        Credentials {
+            service: Some("administrator".into()),
+            ..Credentials::default()
+        },
+    )
+    .unwrap();
+    let mut input = Vec::new();
+    for (ordinal, hash) in [(41, first), (8, absent), (42, first), (9, second)] {
+        input.extend_from_slice(&delete_frame(ordinal, hash));
+    }
+    let response = app
+        .clone()
+        .oneshot(authorized_batch_delete_request(input))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frames = parse_frames(&to_bytes(response.into_body(), 4096).await.unwrap());
+    assert_eq!(frames.len(), 4);
+    assert_eq!(
+        frames.iter().map(|frame| frame.ordinal).collect::<Vec<_>>(),
+        vec![41, 8, 42, 9]
+    );
+    assert_eq!(
+        frames.iter().map(|frame| frame.kind).collect::<Vec<_>>(),
+        vec![RESULT_DELETE; 4]
+    );
+    assert_eq!(
+        frames.iter().map(|frame| frame.status).collect::<Vec<_>>(),
+        vec![0, 1, 1, 0]
+    );
+    assert_eq!(
+        frames.iter().map(|frame| frame.hash).collect::<Vec<_>>(),
+        vec![first, absent, first, second]
+    );
+    assert!(!coordinator.exists(first).await.unwrap());
+    assert!(!coordinator.exists(second).await.unwrap());
+
+    drop(app);
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    let reopened = Coordinator::open(c).await.unwrap();
+    assert!(!reopened.exists(first).await.unwrap());
+    assert!(!reopened.exists(second).await.unwrap());
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_delete_keeps_accepted_deletions_on_malformed_input_and_item_limit() {
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir);
+    c.resources.max_batch_items = 2;
+    let coordinator = Coordinator::open(c).await.unwrap();
+    let first = coordinator
+        .put(Bytes::from_static(b"malformed prefix"))
+        .await
+        .unwrap()
+        .hash;
+    let second = coordinator
+        .put(Bytes::from_static(b"limit prefix"))
+        .await
+        .unwrap()
+        .hash;
+    let third = coordinator
+        .put(Bytes::from_static(b"limit suffix"))
+        .await
+        .unwrap()
+        .hash;
+    let app = server::router_with_mcp_credentials(
+        coordinator.clone(),
+        CancellationToken::new(),
+        Credentials {
+            service: Some("administrator".into()),
+            ..Credentials::default()
+        },
+    )
+    .unwrap();
+
+    let mut malformed = delete_frame(1, first).to_vec();
+    malformed.extend_from_slice(&encode_frame(&Frame {
+        kind: REQUEST_DELETE,
+        status: 0,
+        ordinal: 2,
+        hash: second,
+        payload: Bytes::from_static(b"must be empty"),
+    }));
+    let response = app
+        .clone()
+        .oneshot(authorized_batch_delete_request(malformed))
+        .await
+        .unwrap();
+    let frames = parse_frames(&to_bytes(response.into_body(), 4096).await.unwrap());
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        (frames[0].kind, frames[0].status, frames[0].ordinal),
+        (RESULT_DELETE, 0, 1)
+    );
+    assert_eq!(
+        (frames[1].kind, frames[1].status, frames[1].ordinal),
+        (255, 3, u64::MAX)
+    );
+    assert!(!coordinator.exists(first).await.unwrap());
+    assert!(coordinator.exists(second).await.unwrap());
+
+    let mut over_limit = Vec::new();
+    for (ordinal, hash) in [(3, second), (4, third), (5, second)] {
+        over_limit.extend_from_slice(&delete_frame(ordinal, hash));
+    }
+    let response = app
+        .oneshot(authorized_batch_delete_request(over_limit))
+        .await
+        .unwrap();
+    let frames = parse_frames(&to_bytes(response.into_body(), 4096).await.unwrap());
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames[..2]
+            .iter()
+            .map(|frame| frame.status)
+            .collect::<Vec<_>>(),
+        vec![0, 0]
+    );
+    assert_eq!(
+        (frames[2].kind, frames[2].status, frames[2].ordinal),
+        (255, 5, u64::MAX)
+    );
+    assert!(!coordinator.exists(second).await.unwrap());
+    assert!(!coordinator.exists(third).await.unwrap());
     coordinator.shutdown().await.unwrap();
 }
 
