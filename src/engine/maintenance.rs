@@ -782,6 +782,8 @@ impl Store {
                 timestamp: now(),
             }];
             if let Some(loc) = location {
+                self.read_location_generation
+                    .fetch_add(1, Ordering::Relaxed);
                 let id = Uuid::from_bytes(loc.segment);
                 let value = self
                     .segments
@@ -1318,6 +1320,10 @@ impl Store {
                             relocated += 1;
                         }
                     }
+                    if !changes.is_empty() {
+                        self.read_location_generation
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     if let Some(meta) = &destination {
                         changes.push(Mutation::segment(meta));
                     }
@@ -1660,6 +1666,7 @@ impl Store {
             #[cfg(test)]
             lane_pause,
             visibility,
+            read_location_generation: _,
             files,
             files_available,
             object_count,
@@ -2042,6 +2049,7 @@ pub(super) fn verify_v1(
         #[cfg(test)]
         lane_pause: Mutex::new(None),
         visibility: RwLock::new(()),
+        read_location_generation: AtomicU64::new(0),
         files: Mutex::new(FileCache {
             entries: VecDeque::new(),
             max: config.resources.max_open_segments,
@@ -2165,6 +2173,7 @@ pub(super) fn verify_v2(
         #[cfg(test)]
         lane_pause: Mutex::new(None),
         visibility: RwLock::new(()),
+        read_location_generation: AtomicU64::new(0),
         files: Mutex::new(FileCache {
             entries: VecDeque::new(),
             max: config.resources.max_open_segments,
@@ -2212,6 +2221,55 @@ pub(super) fn verify_v2(
 #[cfg(test)]
 mod witness_tests {
     use super::*;
+
+    #[test]
+    fn resolved_read_uses_current_location_after_delete_and_reinsert() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.root = root.path().join("store");
+        let store = Store::open(&config).unwrap();
+        let payload = Bytes::from_static(b"resolved read");
+        let hash = store.put_many(std::slice::from_ref(&payload)).unwrap()[0].hash;
+        let old = store.read_snapshot().location(&hash).unwrap().unwrap();
+        assert_eq!(
+            store.get_resolved(&hash, old).unwrap().unwrap(),
+            payload.as_ref()
+        );
+
+        assert!(store.delete(&hash).unwrap().deleted);
+        assert!(store.get_resolved(&hash, old).unwrap().is_none());
+        store.put_many(std::slice::from_ref(&payload)).unwrap();
+        assert_ne!(store.location(&hash).unwrap().unwrap(), old.location);
+        assert_eq!(
+            store.get_resolved(&hash, old).unwrap().unwrap(),
+            payload.as_ref()
+        );
+    }
+
+    #[test]
+    fn resolved_read_survives_gc_relocation_and_source_retirement() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.root = root.path().join("store");
+        config.gc.min_free_mib = 0;
+        let store = Store::open(&config).unwrap();
+        let payload = Bytes::from_static(b"live object");
+        let written = store
+            .put_many(&[Bytes::from(vec![42; 128 * 1024]), payload.clone()])
+            .unwrap();
+        store.seal().unwrap();
+        store.delete(&written[0].hash).unwrap();
+        let hash = written[1].hash;
+        let old = store.read_snapshot().location(&hash).unwrap().unwrap();
+
+        let result = store.collect_garbage(true).unwrap();
+        assert_eq!(result["relocated_objects"], 1);
+        assert_ne!(store.location(&hash).unwrap().unwrap(), old.location);
+        assert_eq!(
+            store.get_resolved(&hash, old).unwrap().unwrap(),
+            payload.as_ref()
+        );
+    }
 
     #[test]
     fn startup_replays_only_unapplied_mutations_and_keeps_exact_count() {

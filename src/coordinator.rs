@@ -122,6 +122,14 @@ pub struct IoStatus {
     pub latency_p99_ms: f64,
     pub index_lookup_ms: f64,
     pub queue_wait_ms: f64,
+    #[serde(default)]
+    pub read_dequeue_wait_ms: f64,
+    #[serde(default)]
+    pub read_lookup_dispatch_ms: f64,
+    #[serde(default)]
+    pub read_snapshot_wait_ms: f64,
+    #[serde(default)]
+    pub read_worker_wait_ms: f64,
     pub disk_read_ms: f64,
     pub storage_write_ms: f64,
     #[serde(default)]
@@ -171,6 +179,10 @@ struct Counters {
     events: Mutex<VecDeque<String>>,
     index_lookup_us: AtomicU64,
     queue_wait_us: AtomicU64,
+    read_dequeue_wait_us: AtomicU64,
+    read_lookup_dispatch_us: AtomicU64,
+    read_snapshot_wait_us: AtomicU64,
+    read_worker_wait_us: AtomicU64,
     disk_read_us: AtomicU64,
     storage_write_us: AtomicU64,
     write_batches: AtomicU64,
@@ -228,6 +240,12 @@ impl Counters {
             latency_p99_ms: percentile(99),
             index_lookup_ms: self.index_lookup_us.load(Ordering::Relaxed) as f64 / 1000.,
             queue_wait_ms: self.queue_wait_us.load(Ordering::Relaxed) as f64 / 1000.,
+            read_dequeue_wait_ms: self.read_dequeue_wait_us.load(Ordering::Relaxed) as f64 / 1000.,
+            read_lookup_dispatch_ms: self.read_lookup_dispatch_us.load(Ordering::Relaxed) as f64
+                / 1000.,
+            read_snapshot_wait_ms: self.read_snapshot_wait_us.load(Ordering::Relaxed) as f64
+                / 1000.,
+            read_worker_wait_ms: self.read_worker_wait_us.load(Ordering::Relaxed) as f64 / 1000.,
             disk_read_ms: self.disk_read_us.load(Ordering::Relaxed) as f64 / 1000.,
             storage_write_ms: self.storage_write_us.load(Ordering::Relaxed) as f64 / 1000.,
             write_batches: self.write_batches.load(Ordering::Relaxed),
@@ -1180,6 +1198,22 @@ impl Coordinator {
             ("latency_p95_ms", io.latency_p95_ms),
             ("latency_p99_ms", io.latency_p99_ms),
             ("queue_wait_seconds_total", io.queue_wait_ms / 1000.),
+            (
+                "read_dequeue_wait_seconds_total",
+                io.read_dequeue_wait_ms / 1000.,
+            ),
+            (
+                "read_lookup_dispatch_seconds_total",
+                io.read_lookup_dispatch_ms / 1000.,
+            ),
+            (
+                "read_snapshot_wait_seconds_total",
+                io.read_snapshot_wait_ms / 1000.,
+            ),
+            (
+                "read_worker_wait_seconds_total",
+                io.read_worker_wait_ms / 1000.,
+            ),
             ("disk_read_seconds_total", io.disk_read_ms / 1000.),
             ("index_lookup_seconds_total", io.index_lookup_ms / 1000.),
             ("storage_write_seconds_total", io.storage_write_ms / 1000.),
@@ -1255,16 +1289,35 @@ async fn read_loop(
                 Err(_) => break,
             }
         }
-        // Resolve metadata in one blocking job. Sort HDD reads only within aged priority classes.
+        let dequeued = Instant::now();
+        counters.read_dequeue_wait_us.fetch_add(
+            batch
+                .iter()
+                .map(|r| dequeued.duration_since(r.submitted).as_micros() as u64)
+                .sum(),
+            Ordering::Relaxed,
+        );
+        // Take one published index snapshot for the batch. Lookups on the
+        // immutable snapshot do not hold the visibility lock against writers.
         let db = store.clone();
         let hdd = config.reads.policy == "hdd";
         let lookup_counters = counters.clone();
+        let lookup_submitted = Instant::now();
         let resolved = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            lookup_counters.read_lookup_dispatch_us.fetch_add(
+                started.duration_since(lookup_submitted).as_micros() as u64,
+                Ordering::Relaxed,
+            );
+            let snapshot = db.read_snapshot();
+            lookup_counters
+                .read_snapshot_wait_us
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let mut items: Vec<_> = batch
                 .into_iter()
                 .map(|r| {
                     let start = Instant::now();
-                    let location = db.location(&r.hash).map_err(|e| format!("{e:#}"));
+                    let location = snapshot.location(&r.hash).map_err(|e| format!("{e:#}"));
                     lookup_counters
                         .index_lookup_us
                         .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1277,7 +1330,7 @@ async fn read_loop(
                     l.as_ref()
                         .ok()
                         .and_then(|x| x.as_ref())
-                        .map(|l| (l.segment, l.offset))
+                        .map(|read| (read.location.segment, read.location.offset))
                         .unwrap_or(([0; 16], 0))
                 } else {
                     ([0; 16], 0)
@@ -1307,7 +1360,7 @@ async fn read_loop(
         for (request, location) in items {
             counters.read_queue.fetch_sub(1, Ordering::Relaxed);
             let length = match &location {
-                Ok(Some(l)) => l.length,
+                Ok(Some(read)) => read.location.length,
                 _ => 0,
             };
             if length > config.max_object_bytes() as u64 {
@@ -1329,10 +1382,15 @@ async fn read_loop(
                     continue;
                 }
             };
+            let worker_started = Instant::now();
             let worker = match workers.clone().acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => break,
             };
+            counters.read_worker_wait_us.fetch_add(
+                worker_started.elapsed().as_micros() as u64,
+                Ordering::Relaxed,
+            );
             counters.queue_wait_us.fetch_add(
                 request.submitted.elapsed().as_micros() as u64,
                 Ordering::Relaxed,
@@ -1350,10 +1408,12 @@ async fn read_loop(
                 let result = match location {
                     Err(e) => Err(e),
                     Ok(None) => Ok(None),
-                    Ok(Some(_)) => tokio::task::spawn_blocking(move || db.get(&hash))
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r.map_err(|e| format!("{e:#}"))),
+                    Ok(Some(read)) => {
+                        tokio::task::spawn_blocking(move || db.get_resolved(&hash, read))
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| format!("{e:#}")))
+                    }
                 };
                 counters
                     .disk_read_us

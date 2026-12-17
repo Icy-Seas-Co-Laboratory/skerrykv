@@ -154,6 +154,10 @@ All fields have defaults:
 
 Buffered objects must fit a segment with framing overhead; large streaming objects have their own limit and use temporary files. Resource limits must fit the configured buffered object and stream chunk. The reported configured application budget is not a whole-process RSS bound: database memtables, runtime and network/TLS buffers, allocator overhead, and checkpoint scratch state also use memory. A full read buffer budget produces a retryable resource error rather than waiting indefinitely behind slow responses. Accepted TCP connections are capped at twice `resources.max_requests`, including idle sockets. See [performance and memory controls](PERFORMANCE_UPGRADE.md) for streaming deadlines and disk-reserve behavior.
 
+### Read scheduling metrics
+
+The existing `queue_wait_ms` counter covers the gap from read submission to worker admission. In `/v1/status`, `read_dequeue_wait_ms` measures time before the dispatcher takes a request and `read_worker_wait_ms` measures time waiting for read-worker slots. Both are summed per object. The `read_lookup_dispatch_ms` and `read_snapshot_wait_ms` counters are summed per scheduler batch. They measure blocking-pool dispatch and acquiring the published index snapshot, respectively. The same timers appear as cumulative seconds in `/v1/metrics`. Cache hits bypass this scheduler.
+
 ## Verification, recovery, and imports
 
 Stop the service before maintenance:

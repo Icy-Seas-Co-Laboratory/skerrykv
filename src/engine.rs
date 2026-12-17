@@ -2,7 +2,7 @@
 use crate::config::Config;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable, Snapshot};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -55,6 +55,32 @@ pub struct Location {
     pub offset: u64,
     pub length: u64,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedRead {
+    pub(crate) location: Location,
+    generation: u64,
+}
+
+pub(crate) struct ReadSnapshot<'a> {
+    objects: &'a Keyspace,
+    snapshot: Snapshot,
+    generation: u64,
+}
+
+impl ReadSnapshot<'_> {
+    pub(crate) fn location(&self, hash: &[u8; 32]) -> Result<Option<ResolvedRead>> {
+        self.snapshot
+            .get(self.objects, hash)?
+            .map(|value| {
+                Ok(ResolvedRead {
+                    location: decode_loc(&value)?,
+                    generation: self.generation,
+                })
+            })
+            .transpose()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StorageStatus {
     pub objects: u64,
@@ -134,6 +160,7 @@ pub struct Store {
     #[cfg(test)]
     lane_pause: Mutex<Option<Arc<lanes::LanePause>>>,
     visibility: RwLock<()>,
+    read_location_generation: AtomicU64,
     files: Mutex<FileCache>,
     files_available: Condvar,
     stream_checksums: Mutex<streaming::ChecksumCache>,
@@ -1037,6 +1064,7 @@ impl Store {
             #[cfg(test)]
             lane_pause: Mutex::new(None),
             visibility: RwLock::new(()),
+            read_location_generation: AtomicU64::new(0),
             files: Mutex::new(FileCache {
                 entries: VecDeque::new(),
                 max: config.resources.max_open_segments,
@@ -1654,6 +1682,15 @@ impl Store {
         let _visible = self.visibility.read();
         self.objects.get(hash)?.map(|v| decode_loc(&v)).transpose()
     }
+    pub(crate) fn read_snapshot(&self) -> ReadSnapshot<'_> {
+        let _visible = self.visibility.read();
+        ReadSnapshot {
+            objects: &self.objects,
+            snapshot: self.db.snapshot(),
+            generation: self.read_location_generation.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn exists(&self, hash: &[u8; 32]) -> Result<bool> {
         Ok(self.location(hash)?.is_some())
     }
@@ -1691,14 +1728,40 @@ impl Store {
         }
     }
     pub fn get(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        self.read_object(hash, None)
+    }
+
+    pub(crate) fn get_resolved(
+        &self,
+        hash: &[u8; 32],
+        resolved: ResolvedRead,
+    ) -> Result<Option<Vec<u8>>> {
+        self.read_object(hash, Some(resolved))
+    }
+
+    fn read_object(
+        &self,
+        hash: &[u8; 32],
+        resolved: Option<ResolvedRead>,
+    ) -> Result<Option<Vec<u8>>> {
         let visible = self.visibility.read();
-        let Some(loc) = self
-            .objects
-            .get(hash)?
-            .map(|v| decode_loc(&v))
-            .transpose()?
-        else {
-            return Ok(None);
+        // Existing mappings move only during GC or deletion. Both invalidate
+        // snapshots under visibility before changing the index. A matching
+        // generation lets us skip the object lookup and still pin a current file.
+        let loc = if let Some(resolved) = resolved
+            .filter(|read| read.generation == self.read_location_generation.load(Ordering::Relaxed))
+        {
+            resolved.location
+        } else {
+            let Some(location) = self
+                .objects
+                .get(hash)?
+                .map(|v| decode_loc(&v))
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            location
         };
         let id = Uuid::from_bytes(loc.segment);
         let v = self
