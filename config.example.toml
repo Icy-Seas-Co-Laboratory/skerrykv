@@ -29,13 +29,13 @@ batch_max_bytes_mib = 16 # Write aggregation target, not request admission capac
 policy = "ssd" # or "hdd"
 max_concurrency = 32
 hdd_window_ms = 4
-queue_items = 1024
+queue_items = 4096
 
 [resources]
 max_object_mib = 64
 max_inflight_read_mib = 256
 max_open_segments = 256
-max_requests = 128
+max_requests = 256
 max_batch_items = 4096
 admission_timeout_ms = 20000
 max_inflight_per_batch = 32

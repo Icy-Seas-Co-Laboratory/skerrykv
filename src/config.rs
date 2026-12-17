@@ -87,7 +87,7 @@ impl Default for Segments {
         Self {
             max_size_bytes: 8 * 1024 * 1024 * 1024,
             growth_factor: 1,
-            seal_max_mib_per_second: 128,
+            seal_max_mib_per_second: 64,
         }
     }
 }

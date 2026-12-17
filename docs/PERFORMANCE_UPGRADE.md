@@ -14,7 +14,7 @@ This note describes the 0.3.0 capacity controls and the I/O tradeoffs they intro
 | Stream deadlines | `transfer_timeout_seconds = 3600`, `idle_timeout_seconds = 30` | Handler deadline for stream uploads/GET preparation and stalled streamed-GET consumer timeout. Upload body chunks also have a fixed 30-second idle wait. |
 | Write byte budgets | `writes.max_pending_mib = 256`, `writes.batch_max_bytes_mib = 16` | The former bounds upload and queued-write payload bytes; the latter is a write aggregation target. |
 | Batch admission | `resources.max_inflight_per_batch = 32`, `resources.admission_timeout_ms = 20000` | Caps concurrent batch items and time spent waiting for admission. An explicit timeout in an existing config takes precedence. |
-| Segment sealing | `segments.seal_max_mib_per_second = 128` | Caps background seal scan bandwidth. Zero disables throttling. |
+| Segment sealing | `segments.seal_max_mib_per_second = 64` | Caps background seal scan bandwidth. Zero disables throttling. |
 | Cache budgets | `payload_mib = 256`, `index_mib = 128`, `metadata_mib = 64` | Separate payload, Fjall block-cache, and estimated cache-index/history budgets. |
 | Checkpoint | enabled, every 300 seconds | A checkpoint is attempted periodically after at least 256 MiB of journal growth. |
 
