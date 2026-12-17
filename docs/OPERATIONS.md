@@ -156,7 +156,7 @@ Buffered objects must fit a segment with framing overhead; large streaming objec
 
 ### Read scheduling metrics
 
-The existing `queue_wait_ms` counter covers the gap from read submission to worker admission. In `/v1/status`, `read_dequeue_wait_ms` measures time before the dispatcher takes a request and `read_worker_wait_ms` measures time waiting for read-worker slots. Both are summed per object. The `read_lookup_dispatch_ms` and `read_snapshot_wait_ms` counters are summed per scheduler batch. They measure blocking-pool dispatch and acquiring the published index snapshot, respectively. The same timers appear as cumulative seconds in `/v1/metrics`. Cache hits bypass this scheduler.
+The existing `queue_wait_ms` counter sums queue delays from both the read scheduler and the write lanes. In `/v1/status`, `read_dequeue_wait_ms` measures time before the dispatcher takes a request and `read_worker_wait_ms` measures time waiting for read-worker slots. Both are summed per object. The `read_lookup_dispatch_ms` and `read_snapshot_wait_ms` counters are summed per scheduler batch. They measure blocking-pool dispatch and acquiring the published index snapshot, respectively. The same timers appear as cumulative seconds in `/v1/metrics`. Cache hits bypass this scheduler.
 
 ## Verification, recovery, and imports
 
