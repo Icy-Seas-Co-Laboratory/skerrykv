@@ -1,5 +1,40 @@
 # Deletion and maintenance
 
+## Put the Fjall index on a separate drive
+
+Create an empty, dedicated directory on the mounted SSD. Set `index_root` to
+that directory in the store configuration.
+
+```toml
+[storage]
+root = "/mnt/archive/skerry"
+index_root = "/mnt/ssd/skerry-index"
+index_min_free_mib = 256
+```
+
+SkerryKV claims the directory for this archive. The archive retains the
+segments, mutation journal, store lock, and activation records. If you omit
+`index_root`, Fjall generations live in `<storage.root>/index`.
+
+For an existing v2 or v3 archive, stop the service and rebuild using the updated
+configuration. This reconstructs the index from the archive journal, checks
+the segment files, and selects the new generation. It retains the previous
+generation on its original drive.
+
+```sh
+skerry rebuild-index --path /etc/skerry/config.toml
+skerry serve --config /etc/skerry/config.toml
+```
+
+For a v1 archive, upgrade with its existing index before setting `index_root`.
+Use the same configuration file for offline verification and vacuum. If the SSD
+is lost, mount a replacement, create an empty index directory, and run the same
+offline rebuild. If you want to return to local storage, remove `index_root` and
+rebuild before starting the service. Startup reports an error when the selected
+index is unavailable.
+
+## Delete and collect objects
+
 Delete an object by its 64-character BLAKE3 digest through the live service:
 
 ```sh
@@ -13,14 +48,28 @@ response makes the deletion durable subject to the storage synchronization
 assumptions in [FORMAT.md](FORMAT.md). An interrupted request may have committed,
 so retry it. A later PUT of the same bytes may create the object again.
 
-Run an online collection pass with `skerry gc`, or `skerry gc --force` to
-request a forced pass. Both require the service administrator credential. Force
-bypasses age, cooldown and garbage-ratio thresholds, but retains the copy budget,
-rate limit, and free-space reserve. The service also supports
-`POST /v1/admin/gc?force=true`. A pass can outlast the service request deadline;
-if a request times out or disconnects, the outcome is unknown and the operation
-continues. Check `skerry status --json` for `gc.running`, `gc.last_result` and
-`gc.last_error`; a subsequent pass is safe.
+Run `skerry gc --estimate` to preview one online pass. Add `--force` to preview
+a forced pass. The preview reads sealed record headers and index entries without
+reading object payloads or rewriting files. It reports candidate segments, source
+bytes, bytes to copy, estimated segment-file savings, and the largest per-segment
+free-space requirement including the configured reserve. With a separate index
+drive, it also reports that drive's free-space requirement. The time estimate uses
+the measured planning scan, projected rescanning, and the configured copy rate
+limit. Filesystem syncs, journal publication, and waiting for readers can extend
+the run. Concurrent writes and deletions can change the eventual result.
+
+Run `skerry gc` to collect. The CLI prints progress to stderr and the final JSON
+result to stdout. `skerry status --json` shows the latest manual or scheduled
+pass under `gc.progress`, including the phase, counters, rates, and ETA when
+there is enough information to compute one. `gc.running`, `gc.last_result`,
+and `gc.last_error` report the run outcome. Use `--force` to bypass age,
+cooldown, and garbage-ratio thresholds while keeping the copy budget, rate
+limit, and free-space reserve.
+
+Both commands require the service administrator credential. The HTTP equivalents
+are `GET /v1/admin/gc` for the preview and `POST /v1/admin/gc` to collect. Both
+accept `force=true`. Add `follow=true` to the POST to stream progress and the
+terminal result. A started pass continues after a timeout or disconnect.
 
 V2 journal checkpointing is enabled by default. It runs every
 `checkpoint.interval_seconds` when journal growth since the prior checkpoint

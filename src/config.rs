@@ -63,6 +63,11 @@ impl Default for Server {
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
     pub root: PathBuf,
+    /// Optional dedicated directory for Fjall generations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_root: Option<PathBuf>,
+    /// Minimum free space reserved on a separately configured index drive.
+    pub index_min_free_mib: u64,
     /// Minimum free bytes reserve, in MiB, retained before any store upload.
     pub min_free_mib: u64,
 }
@@ -70,8 +75,17 @@ impl Default for Storage {
     fn default() -> Self {
         Self {
             root: PathBuf::from("./data"),
+            index_root: None,
+            index_min_free_mib: 256,
             min_free_mib: 256,
         }
+    }
+}
+impl Storage {
+    pub fn index_root(&self) -> PathBuf {
+        self.index_root
+            .clone()
+            .unwrap_or_else(|| self.root.join("index"))
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +491,12 @@ impl Config {
                 .unwrap_or(Path::new("."))
                 .join(&config.storage.root);
         }
+        if let Some(index_root) = &mut config.storage.index_root
+            && index_root.is_relative()
+            && !index_root.as_os_str().is_empty()
+        {
+            *index_root = path.parent().unwrap_or(Path::new(".")).join(&*index_root);
+        }
         config.apply_env()?;
         config.validate()?;
         Ok(config)
@@ -595,6 +615,17 @@ impl Config {
         ensure!(
             self.storage.min_free_mib <= 65536,
             "storage.min_free_mib must be <= 65536 MiB"
+        );
+        ensure!(
+            self.storage
+                .index_root
+                .as_ref()
+                .is_none_or(|path| !path.as_os_str().is_empty()),
+            "storage.index_root must be a nonempty path"
+        );
+        ensure!(
+            self.storage.index_min_free_mib <= 65536,
+            "storage.index_min_free_mib must be <= 65536 MiB"
         );
         ensure!(
             self.cache.max_entries <= 16_000_000,
@@ -761,6 +792,21 @@ mod tests {
             invalid_reservation.resources.max_requests;
         assert!(invalid_reservation.validate().is_err());
         assert!(toml::from_str::<Config>("[reads]\npolciy='ssd'").is_err());
+    }
+
+    #[test]
+    fn external_index_path_is_relative_to_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "[storage]\nindex_root = 'ssd/skerry-index'").unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.storage.index_root(),
+            directory.path().join("ssd/skerry-index")
+        );
+
+        std::fs::write(&path, "[storage]\nindex_root = ''").unwrap();
+        assert!(Config::load(&path).is_err());
     }
     #[test]
     fn large_cache_entry_capacity_is_validated() {

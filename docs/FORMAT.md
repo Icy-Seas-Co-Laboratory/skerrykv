@@ -121,16 +121,20 @@ of active files; verification alone does not truncate them.
 
 ## Index generations and activation
 
-Generation directories are `index/generation-<UUID>/`. Immutable activation
-records are `index/activation-<20-digit-sequence>.json`. Contents are a JSON
+Generation directories are `index/generation-<UUID>/` by default. With
+`storage.index_root`, those directories live under the configured index root.
+The archive and external directory each carry a matching
+`.skerry-index-owner` identifier. The archive retains the immutable
+`index/activation-<20-digit-sequence>.json` records. Contents are a JSON
 object `{version:1,generation:<directory-name>,sequence:<integer>}` for v1,
 or `{version:2,generation:<directory-name>,sequence:<integer>,journal:<name>}`
 for v2, encoded as
 UTF-8, followed by four LE bytes containing CRC-32 of exactly the JSON bytes.
 No trailing newline is required. `.activation-*.tmp` files are unpublished.
 
-Activation synchronizes the candidate database, closes handles, writes and
-synchronizes a new temporary activation file, then renames it to a new,
+Once the candidate database and its directory are durable on the generation
+filesystem, the service writes and synchronizes a temporary activation file
+on the archive. It then renames the file to a new,
 previously nonexistent activation filename and synchronizes the containing
 directory where supported. No existing generation is renamed or replaced.
 The highest activation filename selects the generation. An invalid newest

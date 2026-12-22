@@ -49,6 +49,59 @@ fn deletion_survives_index_directory_loss_and_explicit_rebuild() {
 }
 
 #[test]
+fn external_index_migration_preserves_authority_and_maintenance() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = config(directory.path());
+    let store = Store::open(&config).unwrap();
+    let put = store
+        .put_many(&[Bytes::from_static(b"live"), Bytes::from_static(b"deleted")])
+        .unwrap();
+    store.seal().unwrap();
+    store.delete(&put[1].hash).unwrap();
+    let old_name = store.indexes(None, 10).unwrap().indexes.remove(0).name;
+    drop(store);
+
+    let index = directory.path().join("fast-index");
+    fs::create_dir(&index).unwrap();
+    config.storage.index_root = Some(index.clone());
+    config.storage.index_min_free_mib = 0;
+    assert!(Store::open(&config).is_err());
+    Store::rebuild(&config, false).unwrap();
+    assert!(config.storage.root.join("index").join(old_name).is_dir());
+    let store = Store::open(&config).unwrap();
+    let selected = store.indexes(None, 10).unwrap().indexes.remove(0);
+    assert!(selected.selected && index.join(selected.name).is_dir());
+    assert_eq!(store.get(&put[0].hash).unwrap().unwrap(), b"live");
+    assert!(!store.exists(&put[1].hash).unwrap());
+    assert_eq!(store.collect_garbage(true).unwrap()["retired_segments"], 1);
+    store.checkpoint_journal(true, None).unwrap();
+    drop(store);
+    Store::verify(&config).unwrap();
+    Store::vacuum(&config, false).unwrap();
+    assert_eq!(
+        Store::open(&config)
+            .unwrap()
+            .indexes(None, 10)
+            .unwrap()
+            .indexes
+            .len(),
+        1
+    );
+
+    let mut other = config.clone();
+    other.storage.root = directory.path().join("unrelated");
+    assert!(Store::open(&other).is_err());
+    let missing = directory.path().join("offline-index");
+    fs::rename(&index, &missing).unwrap();
+    assert!(Store::open(&config).is_err());
+    fs::create_dir(&index).unwrap();
+    Store::rebuild(&config, false).unwrap();
+    let store = Store::open(&config).unwrap();
+    assert_eq!(store.get(&put[0].hash).unwrap().unwrap(), b"live");
+    assert!(!store.exists(&put[1].hash).unwrap());
+}
+
+#[test]
 fn collector_reclaims_deleted_payload_and_preserves_live_empty_object() {
     let directory = tempfile::tempdir().unwrap();
     let config = config(directory.path());
@@ -59,8 +112,16 @@ fn collector_reclaims_deleted_payload_and_preserves_live_empty_object() {
     store.seal().unwrap();
     store.delete(&results[0].hash).unwrap();
     let before = store.status().unwrap().physical_bytes;
+    let preview = store.estimate_garbage_collection(true).unwrap();
+    assert_eq!(preview["status"], "estimated");
+    let estimate = &preview["estimate"];
+    assert_eq!(estimate["segments"], 1);
+    assert_eq!(estimate["copy_bytes"], 64);
+    assert!(estimate["estimated_seconds"].as_f64().unwrap() > 0.0);
+    assert_eq!(store.status().unwrap().physical_bytes, before);
     let result = store.collect_garbage(true).unwrap();
     assert_eq!(result["retired_segments"], 1);
+    assert_eq!(result["reclaimed_bytes"], estimate["reclaimable_bytes"]);
     assert!(store.status().unwrap().physical_bytes < before);
     assert_eq!(
         store.get(&results[1].hash).unwrap().unwrap(),
@@ -83,6 +144,8 @@ fn collector_leaves_active_and_grace_protected_segments_untouched() {
     store.delete(&hash).unwrap();
     assert_eq!(store.collect_garbage(true).unwrap()["retired_segments"], 0);
     store.seal().unwrap();
+    let preview = store.estimate_garbage_collection(false).unwrap();
+    assert_eq!(preview["estimate"]["segments"], 0);
     assert_eq!(store.collect_garbage(false).unwrap()["retired_segments"], 0);
     assert_eq!(store.collect_garbage(true).unwrap()["retired_segments"], 1);
     assert_eq!(store.status().unwrap().objects, 0);
@@ -249,6 +312,8 @@ fn forced_collection_still_obeys_copy_budget() {
         .unwrap();
     store.seal().unwrap();
     store.delete(&results[1].hash).unwrap();
+    let preview = store.estimate_garbage_collection(true).unwrap();
+    assert_eq!(preview["estimate"]["segments"], 0);
     let result = store.collect_garbage(true).unwrap();
     assert_eq!(result["retired_segments"], 0);
     assert_eq!(result["copied_bytes"], 0);

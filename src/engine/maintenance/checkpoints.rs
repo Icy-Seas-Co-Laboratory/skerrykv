@@ -232,6 +232,7 @@ impl Store {
             (self.db.snapshot(), old.name.clone(), end)
         };
         validate_snapshot(self, &snapshot, &old_name, copied, progress)?;
+        space::ensure_external_index_space(&self.config, 0)?;
         let reserve = (self.config.streaming.min_free_mib as u64)
             .max(self.config.storage.min_free_mib)
             .saturating_mul(1024 * 1024)
@@ -354,7 +355,7 @@ impl Store {
                     failure = Some(super::PublicationFailureGuard::new(&self.publication_fault));
                     batch.commit()?;
                     self.db.persist(PersistMode::SyncAll)?;
-                    let generation = selected_generation(&self.root)?
+                    let generation = selected_generation(&self.config)?
                         .context("missing checkpoint generation")?;
                     // From this point onward keep both journals on error; the
                     // new activation may be durable even if marker sync fails.

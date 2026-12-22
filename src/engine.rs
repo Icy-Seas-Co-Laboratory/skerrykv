@@ -17,7 +17,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+mod gc;
+pub(crate) use gc::GcProgress;
+pub use gc::{GcEstimate, GcPhase, GcProgressSnapshot};
 mod indexes;
+use indexes::{StoreLocks, lock_external_index};
 mod lanes;
 pub(crate) use lanes::PreparedPut;
 pub use lanes::WriteLaneTimingSnapshot;
@@ -173,7 +177,7 @@ pub struct Store {
     retired: Keyspace,
     maintenance: Mutex<()>,
     seals: sealing::SealQueue,
-    _lock: File,
+    _lock: StoreLocks,
 }
 
 fn now() -> u64 {
@@ -572,14 +576,15 @@ fn sync_root_marker(root: &Path, activation: &Activation) -> Result<()> {
     sync_dir(root)?;
     Ok(())
 }
-fn selected_generation(root: &Path) -> Result<Option<PathBuf>> {
-    let Some(a) = selected_activation(root)? else {
+fn selected_generation(config: &Config) -> Result<Option<PathBuf>> {
+    let Some(a) = selected_activation(&config.storage.root)? else {
         return Ok(None);
     };
-    let generation = root.join("index").join(a.generation);
+    let generation = config.storage.index_root().join(a.generation);
     ensure!(
         generation.join("version").exists(),
-        "selected index generation is missing/incomplete; rebuild required"
+        "selected index generation {} is missing or incomplete. Check storage.index_root or run rebuild-index",
+        generation.display()
     );
     Ok(Some(generation))
 }
@@ -596,7 +601,7 @@ fn activate_feature_version(
     feature: Option<u8>,
 ) -> Result<()> {
     let index = root.join("index");
-    fs::create_dir_all(&index)?;
+    durable_mkdir(&index)?;
     let selected = selected_activation(root)?;
     let previous_version = selected.as_ref().map_or(1, |a| a.version);
     let sequence = selected
@@ -640,13 +645,13 @@ fn activate_feature_version(
     failpoint("after_activation")?;
     Ok(())
 }
-fn new_generation(root: &Path) -> Result<PathBuf> {
-    let p = root
-        .join("index")
+fn new_generation(config: &Config) -> Result<PathBuf> {
+    space::ensure_external_index_space(config, 0)?;
+    let p = config
+        .storage
+        .index_root()
         .join(format!("generation-{}", Uuid::new_v4()));
-    fs::create_dir_all(&p)?;
-    sync_dir(&root.join("index"))?;
-    sync_dir(root)?;
+    durable_mkdir(&p)?;
     Ok(p)
 }
 fn open_db(path: &Path, config: &Config) -> Result<(Database, Keyspace, Keyspace)> {
@@ -987,7 +992,27 @@ impl Store {
     ) -> Result<Self> {
         config.validate()?;
         let root = config.storage.root.clone();
-        let lock = store_lock(&root)?;
+        let archive_lock = store_lock(&root)?;
+        let activation = selected_activation(&root)?;
+        ensure!(
+            config.storage.index_root.is_none()
+                || activation.as_ref().is_none_or(|a| a.version >= 2),
+            "upgrade v1 with its existing index before configuring storage.index_root"
+        );
+        if activation.is_none() {
+            ensure!(
+                repair,
+                "store has no selected index; initialize or rebuild first"
+            );
+            ensure!(
+                segment_files(&root)?.is_empty(),
+                "segments exist without an index; run rebuild-index (active records require --salvage)"
+            );
+        }
+        let lock = StoreLocks {
+            _archive: archive_lock,
+            _index: lock_external_index(config, activation.is_none())?,
+        };
         if repair {
             maintenance::cleanup_checkpoint_work(&root)?;
         }
@@ -998,19 +1023,9 @@ impl Store {
             fs::create_dir_all(root.join("segments"))?;
             fs::create_dir_all(root.join("logs"))?;
         }
-        let (generation, new) = match selected_generation(&root)? {
+        let (generation, new) = match selected_generation(config)? {
             Some(p) => (p, false),
-            None => {
-                ensure!(
-                    repair,
-                    "store has no selected index; initialize or rebuild first"
-                );
-                ensure!(
-                    segment_files(&root)?.is_empty(),
-                    "segments exist without an index; run rebuild-index (active records require --salvage)"
-                );
-                (new_generation(&root)?, true)
-            }
+            None => (new_generation(config)?, true),
         };
         let (db, objects, segments) = open_db(&generation, config)?;
         let tombstones = db.keyspace("tombstones", KeyspaceCreateOptions::default)?;
@@ -2324,10 +2339,15 @@ pub fn rebuild(config: &Config, salvage: bool) -> Result<serde_json::Value> {
     if let Some(a) = selected_activation(root)?
         && a.version >= 2
     {
+        let _index_lock = lock_external_index(config, true)?;
         return maintenance::rebuild_v2(config, a);
     }
+    ensure!(
+        config.storage.index_root.is_none(),
+        "upgrade the archive to v2 before rebuilding into storage.index_root"
+    );
     let files = segment_files(root)?;
-    let generation = new_generation(root)?;
+    let generation = new_generation(config)?;
     let (db, objects, segments) = open_db(&generation, config)?;
     let mut ids = HashSet::new();
     let mut skipped = vec![];

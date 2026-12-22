@@ -9,6 +9,9 @@ shutdown_timeout_seconds = 30
 [storage]
 root = "./data"
 min_free_mib = 256 # Global minimum free-space reserve for writes/checkpoints.
+# Optional dedicated directory on a mounted SSD. Create the directory first.
+# index_root = "/mnt/ssd/skerry-index"
+# index_min_free_mib = 256
 
 [segments]
 max_size_bytes = 8589934592

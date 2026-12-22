@@ -765,6 +765,7 @@ impl Store {
             self.deletion_enabled(),
             "v1 stores require explicit upgrade before deletion"
         );
+        space::ensure_external_index_space(&self.config, 0)?;
         let mut writer = self.writer.lock();
         ensure!(
             !writer.faulted,
@@ -827,7 +828,8 @@ impl Store {
         if store.deletion_enabled() {
             let mut version = store.format_version();
             if config.writes.writer_lanes > 1 && version < 3 {
-                let generation = selected_generation(&store.root)?.context("missing generation")?;
+                let generation =
+                    selected_generation(&store.config)?.context("missing generation")?;
                 let journal = store.journal.as_ref().unwrap().lock();
                 activate_feature_version(&store.root, &generation, Some(&journal.name), Some(3))?;
                 version = 3;
@@ -844,7 +846,7 @@ impl Store {
             config.writes.batch_max_records,
         )?;
         failpoint("upgrade_before_activation")?;
-        let generation = selected_generation(&store.root)?.context("missing generation")?;
+        let generation = selected_generation(&store.config)?.context("missing generation")?;
         let version = if config.writes.writer_lanes > 1 { 3 } else { 2 };
         activate_feature_version(&store.root, &generation, Some(&journal.name), Some(version))?;
         Ok(json!({"status":"upgraded","version":version}))
@@ -919,36 +921,51 @@ pub(super) fn rebuild_v2(config: &Config, activation: Activation) -> Result<Valu
             .as_deref()
             .context("missing v2 journal")?,
     )?;
-    let generation = new_generation(root)?;
-    let (db, objects, segments) = open_db(&generation, config)?;
-    let tombstones = db.keyspace("tombstones", KeyspaceCreateOptions::default)?;
-    let retired = db.keyspace("retired", KeyspaceCreateOptions::default)?;
-    journal.replay(&db, &objects, &segments, &tombstones, &retired)?;
-    let count = objects.len()?;
-    // Fully validate referenced bytes, including active committed prefixes.
-    for item in segments.iter() {
-        let (key, value) = item.into_inner()?;
-        let meta = decode_meta(Uuid::from_slice(&key)?, &value)?;
-        let mut file = File::open(segment_path(root, &meta))?;
-        let (count, end) =
-            scan_prefix_visit(&mut file, meta.id, meta.end, false, &mut |_, _| Ok(()))?;
-        ensure!(
-            count == meta.count && end == meta.end,
-            "journal references invalid segment"
-        );
-        if meta.state == 1 {
+    let generation = new_generation(config)?;
+    let candidate = (|| -> Result<_> {
+        let (db, objects, segments) = open_db(&generation, config)?;
+        let tombstones = db.keyspace("tombstones", KeyspaceCreateOptions::default)?;
+        let retired = db.keyspace("retired", KeyspaceCreateOptions::default)?;
+        journal.replay(&db, &objects, &segments, &tombstones, &retired)?;
+        let count = objects.len()?;
+        // Fully validate referenced bytes, including active committed prefixes.
+        for item in segments.iter() {
+            let (key, value) = item.into_inner()?;
+            let meta = decode_meta(Uuid::from_slice(&key)?, &value)?;
+            let mut file = File::open(segment_path(root, &meta))?;
+            let (count, end) =
+                scan_prefix_visit(&mut file, meta.id, meta.end, false, &mut |_, _| Ok(()))?;
             ensure!(
-                scan_file(&segment_path(root, &meta), root, false, true)?.is_some(),
-                "invalid sealed segment"
+                count == meta.count && end == meta.end,
+                "journal references invalid segment"
             );
+            if meta.state == 1 {
+                ensure!(
+                    scan_file(&segment_path(root, &meta), root, false, true)?.is_some(),
+                    "invalid sealed segment"
+                );
+            }
         }
-    }
-    drop(retired);
-    drop(tombstones);
-    drop(objects);
-    drop(segments);
-    drop(db);
-    sync_dir(&generation)?;
+        drop(retired);
+        drop(tombstones);
+        drop(objects);
+        drop(segments);
+        drop(db);
+        sync_dir(&generation)?;
+        space::ensure_external_index_space(config, 0)?;
+        Ok(count)
+    })();
+    let count = match candidate {
+        Ok(count) => count,
+        Err(error) => {
+            // The candidate has never been selected. Free its space so a
+            // failed replay can be retried on the same index drive.
+            if let Err(cleanup) = fs::remove_dir_all(&generation) {
+                tracing::warn!(%cleanup, "could not remove failed index rebuild");
+            }
+            return Err(error);
+        }
+    };
     activate_version(root, &generation, Some(&journal.name))?;
     Ok(
         json!({"status":"rebuilt","version":activation.version,"objects":count,"generation":generation.file_name().unwrap().to_string_lossy()}),
@@ -996,7 +1013,7 @@ impl Output {
         source: &File,
         hash: [u8; 32],
         location: Location,
-        throttle: &mut Throttle,
+        throttle: &Throttle<'_>,
     ) -> Result<Location> {
         let mut record = [0; 64];
         read_exact_at(source, &mut record, location.offset - 64)?;
@@ -1049,21 +1066,15 @@ impl Output {
         Ok(self.meta)
     }
 }
-struct Throttle {
-    start: Instant,
-    bytes: u64,
+struct Throttle<'a> {
     bytes_per_second: u64,
+    progress: Option<&'a GcProgress>,
 }
-impl Throttle {
-    fn new(bytes_per_second: u64) -> Self {
-        Self {
-            start: Instant::now(),
-            bytes: 0,
-            bytes_per_second,
+impl Throttle<'_> {
+    fn copied(&self, bytes: u64) {
+        if let Some(progress) = self.progress {
+            progress.update(|p| p.copied_bytes += bytes);
         }
-    }
-    fn copied(&mut self, bytes: u64) {
-        self.bytes += bytes;
         if self.bytes_per_second > 0 {
             // Charge each bounded write separately, so metadata scans and
             // filesystem stalls cannot accumulate a later burst allowance.
@@ -1071,7 +1082,43 @@ impl Throttle {
                 bytes as f64 / self.bytes_per_second as f64,
             ));
         }
-        self.start = Instant::now();
+    }
+}
+
+const GC_CANDIDATE_LIMIT: usize = 128;
+
+struct GcCandidate {
+    source: Meta,
+    live_count: u64,
+    copy_bytes: u64,
+    ratio: f64,
+}
+
+impl GcCandidate {
+    fn index_headroom(&self) -> Result<u64> {
+        self.live_count
+            .checked_mul(4096)
+            .context("GC index headroom overflow")
+    }
+
+    fn required_free(&self, reserve: u64, separate_index: bool) -> Result<u64> {
+        if self.live_count == 0 {
+            return Ok(0);
+        }
+        let per_record = if separate_index {
+            98 + 1024
+        } else {
+            98 + 4096 + 1024
+        };
+        let metadata = self
+            .live_count
+            .checked_mul(per_record)
+            .context("GC metadata headroom overflow")?;
+        self.copy_bytes
+            .checked_add(metadata)
+            .and_then(|n| n.checked_add(SEGMENT_HEADER + SEGMENT_FOOTER + 64 * 1024))
+            .and_then(|n| n.checked_add(reserve))
+            .context("GC headroom overflow")
     }
 }
 fn visit_locations(
@@ -1117,32 +1164,22 @@ impl Store {
     pub(crate) fn set_publication_fault_for_test(&self, faulted: bool) {
         self.publication_fault.store(faulted, Ordering::Release);
     }
-    /// One pass is limited by max_copy_mib even when explicitly forced. Sealed
-    /// source files stay immutable while ordinary writers and readers proceed.
-    pub fn collect_garbage(&self, force: bool) -> Result<Value> {
-        ensure!(
-            self.deletion_enabled(),
-            "v1 stores require explicit upgrade before collection"
-        );
-        let Some(_maintenance) = self.maintenance.try_lock() else {
-            return Ok(json!({"status":"busy"}));
-        };
-        ensure!(!self.write_faulted(), "write coordinator faulted");
-        self.cleanup_retired()?;
-        let budget = self.config.gc.max_copy_mib * 1024 * 1024;
-        let reserve = self.config.gc.min_free_mib * 1024 * 1024;
-        let mut copied = 0u64;
-        let mut reclaimed = 0u64;
-        let mut retired = 0u64;
-        let mut relocated = 0u64;
-        let mut throttler = Throttle::new(self.config.gc.max_bytes_per_second_mib * 1024 * 1024);
-        let pressure = self.update_space_pressure()?;
+    fn gc_candidates(
+        &self,
+        force: bool,
+        pressure: bool,
+        budget: u64,
+        progress: &GcProgress,
+    ) -> Result<(Vec<GcCandidate>, f64)> {
         // Retain at most 128 segment candidates, never a namespace map. Rank
         // fully dead files first, then actual reclaim ratio (including headers).
         let mut candidates = Vec::new();
+        let started = Instant::now();
+        progress.phase(GcPhase::Planning);
         for item in self.segments.iter() {
             let (key, value) = item.into_inner()?;
             let source = decode_meta(Uuid::from_slice(&key)?, &value)?;
+            progress.update(|p| p.segments_scanned += 1);
             if source.state != 1 {
                 continue;
             }
@@ -1165,6 +1202,7 @@ impl Store {
             let mut live_count = 0u64;
             let mut live_bytes = 0u64;
             visit_locations(&file, &source, |hash, location| {
+                progress.update(|p| p.records_scanned += 1);
                 if self
                     .objects
                     .get(hash)?
@@ -1196,33 +1234,207 @@ impl Store {
             if copy_size > budget {
                 continue;
             }
-            candidates.push((source, live_count, copy_size, ratio));
-            candidates.sort_by(|a, b| {
-                (b.1 == 0)
-                    .cmp(&(a.1 == 0))
-                    .then_with(|| b.3.total_cmp(&a.3))
-                    .then_with(|| b.0.physical.cmp(&a.0.physical))
+            candidates.push(GcCandidate {
+                source,
+                live_count,
+                copy_bytes: copy_size,
+                ratio,
             });
-            candidates.truncate(128);
+            candidates.sort_by(|a, b| {
+                (b.live_count == 0)
+                    .cmp(&(a.live_count == 0))
+                    .then_with(|| b.ratio.total_cmp(&a.ratio))
+                    .then_with(|| b.source.physical.cmp(&a.source.physical))
+            });
+            candidates.truncate(GC_CANDIDATE_LIMIT);
         }
-        for (source, live_count, copy_size, _) in candidates {
-            if copied.saturating_add(copy_size) > budget {
+        Ok((candidates, started.elapsed().as_secs_f64()))
+    }
+
+    fn gc_estimate(
+        &self,
+        candidates: &[GcCandidate],
+        force: bool,
+        pressure: bool,
+        planning_seconds: f64,
+        records_scanned: u64,
+    ) -> Result<GcEstimate> {
+        let mut available = fs2::available_space(&self.root)?;
+        let total = fs2::total_space(&self.root)?;
+        let index_available = self
+            .config
+            .storage
+            .index_root
+            .as_ref()
+            .map(fs2::available_space)
+            .transpose()?;
+        let reserve = self.config.gc.min_free_mib * 1024 * 1024;
+        let mut estimate = GcEstimate {
+            force,
+            space_pressure: pressure,
+            planning_seconds,
+            copy_budget_bytes: self.config.gc.max_copy_mib * 1024 * 1024,
+            copy_rate_limit_bytes_per_second: self.config.gc.max_bytes_per_second_mib * 1024 * 1024,
+            ..GcEstimate::default()
+        };
+        for candidate in candidates {
+            if estimate.copy_bytes.saturating_add(candidate.copy_bytes) > estimate.copy_budget_bytes
+            {
+                continue;
+            }
+            if !force && pressure && !self.space_pressure(available, total, true) {
+                break;
+            }
+            let required = candidate.required_free(reserve, index_available.is_some())?;
+            if required > available {
+                continue;
+            }
+            if let Some(index_available) = index_available {
+                let required =
+                    space::index_required_free(&self.config, candidate.index_headroom()?);
+                if required > index_available {
+                    continue;
+                }
+                estimate.required_index_free_bytes = Some(
+                    estimate
+                        .required_index_free_bytes
+                        .unwrap_or_default()
+                        .max(required),
+                );
+            }
+            let output_bytes = if candidate.live_count > 0 {
+                candidate.copy_bytes + SEGMENT_HEADER + SEGMENT_FOOTER
+            } else {
+                0
+            };
+            let reclaimed = candidate.source.physical.saturating_sub(output_bytes);
+            estimate.segments += 1;
+            estimate.records += candidate.source.count;
+            estimate.source_bytes += candidate.source.physical;
+            estimate.copy_bytes += candidate.copy_bytes;
+            estimate.reclaimable_bytes += reclaimed;
+            estimate.required_free_bytes = estimate.required_free_bytes.max(required);
+            available = available.saturating_add(reclaimed).min(total);
+            if estimate.copy_bytes >= estimate.copy_budget_bytes {
+                break;
+            }
+        }
+        estimate.minimum_copy_seconds =
+            estimate.copy_bytes as f64 / estimate.copy_rate_limit_bytes_per_second as f64;
+        let rescan_seconds =
+            planning_seconds * estimate.records as f64 / records_scanned.max(1) as f64;
+        estimate.estimated_seconds =
+            planning_seconds + rescan_seconds + estimate.minimum_copy_seconds;
+        Ok(estimate)
+    }
+
+    /// Estimate one pass from sealed record headers and current index mappings.
+    pub fn estimate_garbage_collection(&self, force: bool) -> Result<Value> {
+        ensure!(
+            self.deletion_enabled(),
+            "v1 stores require explicit upgrade before collection"
+        );
+        let Some(_maintenance) = self.maintenance.try_lock() else {
+            return Ok(json!({"status":"busy"}));
+        };
+        let pressure = self.space_pressure(
+            fs2::available_space(&self.root)?,
+            fs2::total_space(&self.root)?,
+            self.gc_pressure.load(Ordering::Relaxed),
+        );
+        let budget = self.config.gc.max_copy_mib * 1024 * 1024;
+        let progress = GcProgress::new();
+        let (candidates, seconds) = self.gc_candidates(force, pressure, budget, &progress)?;
+        let estimate = self.gc_estimate(
+            &candidates,
+            force,
+            pressure,
+            seconds,
+            progress.snapshot().records_scanned,
+        )?;
+        Ok(json!({"status":"estimated","estimate":estimate}))
+    }
+
+    /// One pass is limited by max_copy_mib even when explicitly forced. Sealed
+    /// source files stay immutable while ordinary writers and readers proceed.
+    pub fn collect_garbage(&self, force: bool) -> Result<Value> {
+        self.collect_garbage_with_progress(force, &GcProgress::new())
+    }
+
+    pub(crate) fn collect_garbage_with_progress(
+        &self,
+        force: bool,
+        progress: &GcProgress,
+    ) -> Result<Value> {
+        let result = self.run_garbage_collection(force, progress);
+        progress.phase(match &result {
+            Ok(value) if value["status"] == "busy" => GcPhase::Busy,
+            Ok(_) => GcPhase::Completed,
+            Err(_) => GcPhase::Failed,
+        });
+        result
+    }
+
+    fn run_garbage_collection(&self, force: bool, progress: &GcProgress) -> Result<Value> {
+        ensure!(
+            self.deletion_enabled(),
+            "v1 stores require explicit upgrade before collection"
+        );
+        let Some(_maintenance) = self.maintenance.try_lock() else {
+            return Ok(json!({"status":"busy"}));
+        };
+        ensure!(!self.write_faulted(), "write coordinator faulted");
+        space::ensure_external_index_space(&self.config, 0)?;
+        progress.phase(GcPhase::CleaningRetired);
+        self.cleanup_retired()?;
+        let budget = self.config.gc.max_copy_mib * 1024 * 1024;
+        let reserve = self.config.gc.min_free_mib * 1024 * 1024;
+        let mut copied = 0u64;
+        let throttler = Throttle {
+            bytes_per_second: self.config.gc.max_bytes_per_second_mib * 1024 * 1024,
+            progress: Some(progress),
+        };
+        let pressure = self.update_space_pressure()?;
+        let (candidates, seconds) = self.gc_candidates(force, pressure, budget, progress)?;
+        // The forecast is advisory; collection still checks actual disk space
+        // and revalidates every mapping before relocating it.
+        let estimate = self
+            .gc_estimate(
+                &candidates,
+                force,
+                pressure,
+                seconds,
+                progress.snapshot().records_scanned,
+            )
+            .ok();
+        progress.begin_compaction(estimate);
+        for candidate in candidates {
+            if copied.saturating_add(candidate.copy_bytes) > budget {
+                progress.update(|p| p.segments_skipped += 1);
                 continue;
             }
             if !force && pressure && !self.update_space_pressure()? {
                 break;
             }
-            let metadata = live_count
-                .checked_mul(98 + 4096 + 1024)
-                .context("GC metadata headroom overflow")?;
-            let required = copy_size
-                .checked_add(metadata)
-                .and_then(|n| n.checked_add(SEGMENT_HEADER + SEGMENT_FOOTER + 64 * 1024))
-                .and_then(|n| n.checked_add(reserve))
-                .context("GC headroom overflow")?;
-            if live_count > 0 && fs2::available_space(&self.root)? < required {
+            let required =
+                candidate.required_free(reserve, self.config.storage.index_root.is_some())?;
+            if required > 0 && fs2::available_space(&self.root)? < required {
+                progress.update(|p| p.segments_skipped += 1);
                 continue;
             }
+            if let Err(error) =
+                space::ensure_external_index_space(&self.config, candidate.index_headroom()?)
+            {
+                if error.is::<space::StorageFull>() {
+                    progress.update(|p| p.segments_skipped += 1);
+                    continue;
+                }
+                return Err(error);
+            }
+            let GcCandidate {
+                source, live_count, ..
+            } = candidate;
+            progress.phase(GcPhase::Copying);
             let file = {
                 let _visible = self.visibility.read();
                 self.acquire_file(source.id, &segment_path(&self.root, &source))?
@@ -1239,6 +1451,7 @@ impl Store {
                 .write(true)
                 .open(&spool_path)?;
             visit_locations(&file, &source, |hash, old| {
+                progress.update(|p| p.records_processed += 1);
                 if self
                     .objects
                     .get(hash)?
@@ -1251,7 +1464,7 @@ impl Store {
                 let destination = output
                     .as_mut()
                     .context("live object appeared in empty sealed source")?;
-                let new = destination.copy(&file, hash, old, &mut throttler)?;
+                let new = destination.copy(&file, hash, old, &throttler)?;
                 spool.write_all(&hash)?;
                 spool.write_all(&encode_loc(old))?;
                 spool.write_all(&encode_loc(new))?;
@@ -1260,6 +1473,7 @@ impl Store {
             })?;
             drop(file);
             self.files_available.notify_all();
+            progress.phase(GcPhase::Publishing);
             let mut destination = output.map(Output::finish).transpose()?;
             if destination.as_ref().is_some_and(|m| m.count == 0) {
                 fs::remove_file(segment_path(&self.root, destination.as_ref().unwrap()))?;
@@ -1288,6 +1502,7 @@ impl Store {
                 let mut writer = self.writer.lock();
                 ensure!(!writer.faulted, "write coordinator faulted");
                 let _visible = self.visibility.write();
+                let mut relocated_batch = 0;
                 let publication = (|| {
                     let value = self
                         .segments
@@ -1317,7 +1532,7 @@ impl Store {
                                 .checked_sub(old.length)
                                 .context("GC source live underflow")?;
                             destination.as_mut().unwrap().live += new.length;
-                            relocated += 1;
+                            relocated_batch += 1;
                         }
                     }
                     if !changes.is_empty() {
@@ -1334,8 +1549,10 @@ impl Store {
                     writer.faulted = true;
                 }
                 publication?;
+                progress.update(|p| p.relocated_objects += relocated_batch);
                 done += entries.len() as u64;
             }
+            progress.phase(GcPhase::Retiring);
             // All source records were considered; records deleted during copy
             // fail the compare-and-swap and cannot be resurrected by relocation.
             {
@@ -1356,6 +1573,7 @@ impl Store {
                     // dead source until that grace period expires.
                     drop(spool);
                     fs::remove_file(&spool_path)?;
+                    progress.update(|p| p.segments_processed += 1);
                     continue;
                 }
                 // A sealed source never gains locations: explicit PUT writes
@@ -1376,34 +1594,47 @@ impl Store {
             drop(spool);
             fs::remove_file(&spool_path)?;
             let new_physical = destination.as_ref().map_or(0, |m| m.physical);
-            reclaimed += source.physical.saturating_sub(new_physical);
-            retired += 1;
+            let reclaimed_bytes = source.physical.saturating_sub(new_physical);
+            progress.update(|p| {
+                p.segments_processed += 1;
+                p.retired_segments += 1;
+                p.reclaimed_bytes += reclaimed_bytes;
+            });
             if copied >= budget {
                 break;
             }
         }
-        Ok(
-            json!({"status":"collected","copied_bytes":copied,"reclaimed_bytes":reclaimed,"retired_segments":retired,"relocated_objects":relocated,"copy_budget_bytes":budget,"space_pressure":self.update_space_pressure()?,"candidate_limit":128}),
-        )
+        let status = progress.snapshot();
+        Ok(json!({
+            "status": "collected",
+            "copied_bytes": copied,
+            "reclaimed_bytes": status.reclaimed_bytes,
+            "retired_segments": status.retired_segments,
+            "relocated_objects": status.relocated_objects,
+            "copy_budget_bytes": budget,
+            "space_pressure": self.update_space_pressure()?,
+            "candidate_limit": GC_CANDIDATE_LIMIT,
+        }))
     }
     fn update_space_pressure(&self) -> Result<bool> {
         let available = fs2::available_space(&self.root)?;
         let total = fs2::total_space(&self.root)?;
+        let pressure =
+            self.space_pressure(available, total, self.gc_pressure.load(Ordering::Relaxed));
+        self.gc_pressure.store(pressure, Ordering::Relaxed);
+        Ok(pressure)
+    }
+    fn space_pressure(&self, available: u64, total: u64, previous: bool) -> bool {
         let percent = u128::from(available) * 100 / u128::from(total.max(1));
         let reserve = self.config.gc.min_free_mib * 1024 * 1024;
-        let previous = self.gc_pressure.load(Ordering::Relaxed);
-        let pressure = if percent <= u128::from(self.config.gc.low_space_percent)
-            || available < reserve
-        {
+        if percent <= u128::from(self.config.gc.low_space_percent) || available < reserve {
             true
         } else if percent >= u128::from(self.config.gc.target_free_percent) && available >= reserve
         {
             false
         } else {
             previous
-        };
-        self.gc_pressure.store(pressure, Ordering::Relaxed);
-        Ok(pressure)
+        }
     }
     fn mark_cleaned(&self, id: Uuid) -> Result<()> {
         let mut writer = self.writer.lock();
@@ -1486,16 +1717,18 @@ impl Store {
             u64::try_from(store.tombstones.len()?).context("vacuum tombstone count overflow")?;
         let old_segments_count =
             u64::try_from(old_files.len()).context("vacuum segment count overflow")?;
+        let separate_index = config.storage.index_root.is_some();
+        let index_per_entry = if separate_index { 0 } else { 4096 };
         let metadata = objects_count
-            .checked_mul(SEGMENT_HEADER + SEGMENT_FOOTER + 4096 + 1024)
+            .checked_mul(SEGMENT_HEADER + SEGMENT_FOOTER + index_per_entry + 1024)
             .and_then(|n| {
                 tombstones_count
-                    .checked_mul(4096 + 1024)
+                    .checked_mul(index_per_entry + 1024)
                     .and_then(|t| n.checked_add(t))
             })
             .and_then(|n| {
                 old_segments_count
-                    .checked_mul(4096 + 1024)
+                    .checked_mul(index_per_entry + 1024)
                     .and_then(|t| n.checked_add(t))
             })
             .context("vacuum metadata headroom overflow")?;
@@ -1508,7 +1741,15 @@ impl Store {
             fs2::available_space(&root)? >= required,
             "insufficient free space for vacuum: requires at least {required} bytes including configured reserve"
         );
-        let generation = new_generation(&root)?;
+        if separate_index {
+            let index_headroom = objects_count
+                .checked_add(tombstones_count)
+                .and_then(|n| n.checked_add(old_segments_count))
+                .and_then(|n| n.checked_mul(4096))
+                .context("vacuum index headroom overflow")?;
+            space::ensure_external_index_space(config, index_headroom)?;
+        }
+        let generation = new_generation(config)?;
         let (db, objects, segments) = open_db(&generation, config)?;
         let tombstones = db.keyspace("tombstones", KeyspaceCreateOptions::default)?;
         let retired = db.keyspace("retired", KeyspaceCreateOptions::default)?;
@@ -1516,7 +1757,10 @@ impl Store {
         let mut batch = db.batch();
         let mut count = 0;
         let mut new_physical = 0;
-        let mut throttle = Throttle::new(0); // Offline force-full is not the online rate-limited pass.
+        let throttle = Throttle {
+            bytes_per_second: 0,
+            progress: None,
+        };
         for item in store.objects.iter() {
             let (key, value) = item.into_inner()?;
             let hash: [u8; 32] = key.as_ref().try_into()?;
@@ -1543,7 +1787,7 @@ impl Store {
             let location = output
                 .as_mut()
                 .unwrap()
-                .copy(&source, hash, old, &mut throttle)?;
+                .copy(&source, hash, old, &throttle)?;
             batch.insert(&objects, hash, encode_loc(location));
             count += 1;
             if count >= config.writes.batch_max_records {
@@ -1608,6 +1852,7 @@ impl Store {
         drop(segments);
         drop(db);
         sync_dir(&generation)?;
+        space::ensure_external_index_space(config, 0)?;
         failpoint("vacuum_before_activation")?;
         activate_version(&root, &generation, Some(&journal_name))?;
         failpoint("vacuum_after_activation")?;
@@ -1621,14 +1866,15 @@ impl Store {
                 sync_dir(path.parent().unwrap())?;
             }
         }
-        for entry in fs::read_dir(root.join("index"))? {
+        let index_root = config.storage.index_root();
+        for entry in fs::read_dir(&index_root)? {
             let path = entry?.path();
             if path.is_dir()
                 && path != generation
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("generation-"))
+                    .is_some_and(indexes::valid_name)
             {
                 fs::remove_dir_all(path)?;
             }
@@ -1642,13 +1888,13 @@ impl Store {
                 fs::remove_file(path)?;
             }
         }
-        sync_dir(&root.join("index"))?;
+        sync_dir(&index_root)?;
         sync_dir(&root)?;
         Ok(
             json!({"status":"vacuumed","objects":objects_count,"live_payload_bytes":payload_bytes,"physical_bytes_before":old_physical,"physical_bytes_after":new_physical,"reclaimed_bytes":old_physical.saturating_sub(new_physical),"version":format_version}),
         )
     }
-    fn close_keep_lock(self) -> File {
+    fn close_keep_lock(self) -> StoreLocks {
         let Self {
             db,
             objects,
@@ -2012,8 +2258,11 @@ pub(super) fn verify_v1(
 ) -> Result<Value> {
     config.validate()?;
     let root = &config.storage.root;
-    let lock = store_lock(root)?;
-    let generation = selected_generation(root)?
+    let lock = StoreLocks {
+        _archive: store_lock(root)?,
+        _index: lock_external_index(config, false)?,
+    };
+    let generation = selected_generation(config)?
         .context("store has no selected index; initialize or rebuild first")?;
     let copy_path = std::env::temp_dir().join(format!("skerry-v1-index-copy-{}", Uuid::new_v4()));
     struct Cleanup(PathBuf);
@@ -2092,7 +2341,10 @@ pub(super) fn verify_v2(
     progress: Option<&crate::progress::Progress>,
 ) -> Result<Value> {
     config.validate()?;
-    let lock = store_lock(&config.storage.root)?;
+    let lock = StoreLocks {
+        _archive: store_lock(&config.storage.root)?,
+        _index: lock_external_index(config, false)?,
+    };
     let activation = selected_activation(&config.storage.root)?.context("missing v2 activation")?;
     // Opening Fjall may write recovery files, so inspect a private copy.
     let copy_path = std::env::temp_dir().join(format!("skerry-index-copy-{}", Uuid::new_v4()));
@@ -2107,7 +2359,7 @@ pub(super) fn verify_v2(
         p.phase("copying selected index");
     }
     copy_index_dir(
-        &selected_generation(&config.storage.root)?.context("missing selected index")?,
+        &selected_generation(config)?.context("missing selected index")?,
         &copy_path,
         progress,
     )?;
@@ -2370,7 +2622,7 @@ mod witness_tests {
             .unwrap();
         drop(store);
         fs::remove_file(config.storage.root.join("format-v2")).unwrap();
-        let generation = selected_generation(&config.storage.root).unwrap().unwrap();
+        let generation = selected_generation(&config).unwrap().unwrap();
         activate(&config.storage.root, &generation).unwrap();
         let mut before = Vec::new();
         snapshot(&config.storage.root, &config.storage.root, &mut before);
@@ -2659,7 +2911,7 @@ mod witness_tests {
         let last = corrupt.len() - 1;
         corrupt[last] ^= 1;
         fs::write(&path, corrupt).unwrap();
-        let generation = selected_generation(&config.storage.root).unwrap().unwrap();
+        let generation = selected_generation(&config).unwrap().unwrap();
         let (db, objects, segments) = open_db(&generation, &config).unwrap();
         let tombstones = db
             .keyspace("tombstones", KeyspaceCreateOptions::default)

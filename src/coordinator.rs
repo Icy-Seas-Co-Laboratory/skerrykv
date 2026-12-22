@@ -6,7 +6,9 @@ pub use writers::{WriteLaneStatus, WriterStatus};
 
 use crate::{
     config::Config,
-    engine::{DeleteResult, PreparedPut, PutResult, StorageStatus, Store},
+    engine::{
+        DeleteResult, GcProgress, GcProgressSnapshot, PreparedPut, PutResult, StorageStatus, Store,
+    },
 };
 use anyhow::{Result, anyhow, ensure};
 use bytes::Bytes;
@@ -104,6 +106,18 @@ pub struct GcStatus {
     pub completed_runs: u64,
     pub last_result: Option<serde_json::Value>,
     pub last_error: Option<String>,
+    pub progress: Option<GcProgressSnapshot>,
+}
+struct GcRunStatus {
+    status: GcStatus,
+    progress: Option<Arc<GcProgress>>,
+}
+impl GcRunStatus {
+    fn snapshot(&self) -> GcStatus {
+        let mut status = self.status.clone();
+        status.progress = self.progress.as_ref().map(|p| p.snapshot());
+        status
+    }
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IoStatus {
@@ -354,7 +368,7 @@ pub struct Coordinator {
     waiters: Waiters,
     cache: Arc<PayloadCache>,
     read_epoch: Arc<AtomicU64>,
-    gc_status: Arc<Mutex<GcStatus>>,
+    gc_status: Arc<Mutex<GcRunStatus>>,
     gc_gate: Arc<Semaphore>,
     maintenance_stop: tokio_util::sync::CancellationToken,
     monitor_handles: Mutex<Vec<MonitorHandle>>,
@@ -436,9 +450,12 @@ impl Coordinator {
                 cache.maintain();
             }
         });
-        let gc_status = Arc::new(Mutex::new(GcStatus {
-            enabled: config.gc.enabled,
-            ..GcStatus::default()
+        let gc_status = Arc::new(Mutex::new(GcRunStatus {
+            status: GcStatus {
+                enabled: config.gc.enabled,
+                ..GcStatus::default()
+            },
+            progress: None,
         }));
         let maintenance_stop = tokio_util::sync::CancellationToken::new();
         let coordinator = Arc::new(Self {
@@ -841,7 +858,24 @@ impl Coordinator {
         result
     }
     pub async fn collect_garbage(&self, force: bool) -> Result<serde_json::Value> {
+        let (_, handle) = self.start_garbage_collection(force).await?;
+        handle.await?
+    }
+
+    pub async fn estimate_garbage_collection(&self, force: bool) -> Result<serde_json::Value> {
+        self.blocking_metadata(move |store| store.estimate_garbage_collection(force))
+            .await
+    }
+
+    pub(crate) async fn start_garbage_collection(
+        &self,
+        force: bool,
+    ) -> Result<(
+        Arc<GcProgress>,
+        tokio::task::JoinHandle<Result<serde_json::Value>>,
+    )> {
         let request = self.requests.clone().acquire_owned().await?;
+        let progress = Arc::new(GcProgress::new());
         let handle = {
             let _admission = self.admission.lock().await;
             ensure!(
@@ -860,16 +894,29 @@ impl Coordinator {
             let store = self.store.clone();
             let status = self.gc_status.clone();
             let counters = self.counters.clone();
-            status.lock().running = true;
+            let progress = progress.clone();
+            {
+                let mut state = status.lock();
+                state.status.running = true;
+                state.progress = Some(progress.clone());
+            }
             tokio::task::spawn_blocking(move || {
                 struct Run {
-                    status: Arc<Mutex<GcStatus>>,
+                    status: Arc<Mutex<GcRunStatus>>,
                     _request: OwnedSemaphorePermit,
                     _gate: OwnedSemaphorePermit,
                 }
                 impl Drop for Run {
                     fn drop(&mut self) {
-                        self.status.lock().running = false;
+                        let mut state = self.status.lock();
+                        if state.status.running {
+                            state.status.running = false;
+                            state.status.last_error =
+                                Some("garbage collection worker stopped".into());
+                            if let Some(progress) = &state.progress {
+                                progress.phase(crate::engine::GcPhase::Failed);
+                            }
+                        }
                     }
                 }
                 let _run = Run {
@@ -877,8 +924,10 @@ impl Coordinator {
                     _request: request,
                     _gate: gate,
                 };
-                let result = store.collect_garbage(force);
+                let result = store.collect_garbage_with_progress(force, &progress);
                 let mut state = status.lock();
+                let state = &mut state.status;
+                state.running = false;
                 state.completed_runs += 1;
                 match &result {
                     Ok(value) => {
@@ -896,7 +945,7 @@ impl Coordinator {
                 result
             })
         };
-        handle.await?
+        Ok((progress, handle))
     }
     pub async fn get(&self, hash: Hash) -> Result<Option<Bytes>> {
         self.get_priority(hash, Priority::Normal).await
@@ -1006,7 +1055,7 @@ impl Coordinator {
             io: self.counters.snapshot(),
             writers: self.writer_status(),
             cache: self.cache.status(),
-            gc: self.gc_status.lock().clone(),
+            gc: self.gc_status.lock().snapshot(),
             checkpoint: self
                 .checkpoint_state
                 .lock()
@@ -1056,6 +1105,7 @@ impl Coordinator {
         status.io = self.counters.snapshot();
         status.writers = self.writer_status();
         status.storage_io = self.store.write_timings();
+        status.gc = self.gc_status.lock().snapshot();
         status.checkpoint = self
             .checkpoint_state
             .lock()
@@ -2032,7 +2082,7 @@ mod cancellation_tests {
         let c = Coordinator::open(config.clone()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if c.gc_status.lock().completed_runs > 0 {
+                if c.gc_status.lock().status.completed_runs > 0 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2040,9 +2090,9 @@ mod cancellation_tests {
         })
         .await
         .unwrap();
-        assert!(c.gc_status.lock().last_error.is_none());
+        assert!(c.gc_status.lock().status.last_error.is_none());
         assert_eq!(
-            c.gc_status.lock().last_result.as_ref().unwrap()["retired_segments"],
+            c.gc_status.lock().status.last_result.as_ref().unwrap()["retired_segments"],
             1
         );
         c.shutdown().await.unwrap();
@@ -2084,7 +2134,7 @@ mod cancellation_tests {
             .unwrap();
             gc.abort();
             let _ = gc.await;
-            assert!(c.gc_status.lock().running);
+            assert!(c.gc_status.lock().status.running);
             assert_eq!(
                 c.requests.available_permits(),
                 c.config.resources.max_requests - 1
@@ -2102,7 +2152,7 @@ mod cancellation_tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert!(!c.gc_status.lock().running);
+            assert!(!c.gc_status.lock().status.running);
             assert_eq!(c.gc_gate.available_permits(), 1);
             assert_eq!(
                 c.requests.available_permits(),

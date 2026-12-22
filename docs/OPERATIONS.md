@@ -92,6 +92,7 @@ When configured, add `-H "Authorization: Bearer $SKERRY_TOKEN"`. All endpoints e
 | POST | `/v1/objects/batch-delete` | Streaming binary per-item delete results; service administrator credential required |
 | GET | `/v1/cache/stats` | Cache counters |
 | POST | `/v1/admin/cache-clear` | Evict resident payload cache |
+| GET | `/v1/admin/gc` | Estimate the work and savings for one pass; service administrator credential required |
 | POST | `/v1/admin/gc` | Run a collection pass; service administrator credential required |
 | POST | `/v1/admin/checkpoint` | Checkpoint the v2 journal; service administrator credential required |
 | POST | `/v1/admin/shutdown` | Begin graceful shutdown |
@@ -125,7 +126,9 @@ All fields have defaults:
 | `server.admin_listen` | unset | Optional monitoring/shutdown listener with separate request capacity |
 | `server.request_timeout_seconds` | 120 | Handler deadline |
 | `server.shutdown_timeout_seconds` | 30 | HTTP drain interval before final writer persistence |
-| `storage.root` | `./data` | Entire relocatable store |
+| `storage.root` | `./data` | Archive files, journal, and activation records |
+| `storage.index_root` | `<storage.root>/index` | Directory for Fjall generations. Relative paths resolve against the config file. |
+| `storage.index_min_free_mib` | 256 | Free-space reserve for a separately configured index directory |
 | `storage.min_free_mib` | 256 | Global minimum free-space reserve before writes |
 | `segments.max_size_bytes` | 8589934592 | Segment limit including header/footer |
 | `segments.growth_factor` | 1 | 1 disables growth; 2 enables logical geometric file growth |
@@ -193,8 +196,10 @@ service administrator token even on loopback. Repeating a delete is safe; it
 returns HTTP 204 whether the object existed or was already absent. MCP has no
 delete tool, and scoped MCP credentials cannot call the native delete route.
 
-Run an online collection pass with `skerry gc` (or `skerry gc --force`) using
-the service administrator credential. Use `skerry upgrade --path ./data` and `skerry vacuum --path ./data` with the
+Preview an online pass with `skerry gc --estimate` and run it with `skerry gc`.
+Both commands accept `--force` and require the service administrator credential.
+Follow the current pass with `skerry status --json`. Use
+`skerry upgrade --path ./data` and `skerry vacuum --path ./data` with the
 service stopped. New stores use v2; existing v1 stores need explicit upgrade,
 and older binaries reject v2 stores. `skerry vacuum --path ./data --dry-run` reports the planned
 work. These commands require exclusive access to the store. Deletion changes

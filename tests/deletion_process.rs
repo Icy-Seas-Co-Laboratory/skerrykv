@@ -251,3 +251,24 @@ async fn interrupted_gc_preserves_namespace_and_can_be_rerun() {
         assert!(store.get(&f.deleted).unwrap().is_none());
     }
 }
+
+#[test]
+fn interrupted_external_index_rebuild_preserves_archive_selection() {
+    let f = Fixture::new(true);
+    let mut config = f.config.clone();
+    let index_root = f.path.with_file_name("fast-index");
+    std::fs::create_dir(&index_root).unwrap();
+    config.storage.index_root = Some(index_root);
+    config.storage.index_min_free_mib = 0;
+    config.save(&f.path).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skerry"));
+    cmd.arg("rebuild-index").arg("--path").arg(&f.path);
+    configure(&mut cmd, Some("before_activation"));
+    assert!(!cmd.status().unwrap().success());
+    f.assert_namespace(true);
+    assert!(Store::open(&config).is_err());
+    Store::rebuild(&config, false).unwrap();
+    let store = Store::open(&config).unwrap();
+    assert_eq!(store.get(&f.live).unwrap().unwrap(), LIVE);
+    assert!(!store.exists(&f.deleted).unwrap());
+}

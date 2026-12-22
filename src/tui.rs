@@ -366,21 +366,42 @@ fn render_tab(
             field(storage, "payload_bytes"),
             field(storage, "physical_bytes")
         ),
-        1 => format!(
-            "Segments: {}\nActive segment: {}\nActive bytes: {}\nIndex bytes: {}\nOpen segment handles: {}\nActive utilization: {}\nWrite queue bytes/capacity: {}/{}\nSession deduplication bytes saved: {}",
-            field(storage, "segments"),
-            field(storage, "active_segment"),
-            field(storage, "active_bytes"),
-            field(storage, "index_bytes"),
-            field(storage, "open_files"),
-            ratio(
-                storage["active_bytes"].as_u64(),
-                v["segment_capacity_bytes"].as_u64()
-            ),
-            field(v, "write_queue_bytes"),
-            field(v, "write_queue_capacity_bytes"),
-            field(io, "deduplicated_bytes")
-        ),
+        1 => {
+            let mut text = format!(
+                "Segments: {}\nActive segment: {}\nActive bytes: {}\nIndex bytes: {}\nOpen segment handles: {}\nActive utilization: {}\nWrite queue bytes/capacity: {}/{}\nSession deduplication bytes saved: {}",
+                field(storage, "segments"),
+                field(storage, "active_segment"),
+                field(storage, "active_bytes"),
+                field(storage, "index_bytes"),
+                field(storage, "open_files"),
+                ratio(
+                    storage["active_bytes"].as_u64(),
+                    v["segment_capacity_bytes"].as_u64()
+                ),
+                field(v, "write_queue_bytes"),
+                field(v, "write_queue_capacity_bytes"),
+                field(io, "deduplicated_bytes")
+            );
+            let progress = &v["gc"]["progress"];
+            if !progress.is_null() {
+                let mib = |key: &str| progress[key].as_f64().unwrap_or_default() / 1_048_576.0;
+                let eta = progress["eta_seconds"]
+                    .as_f64()
+                    .map_or_else(|| "—".into(), |seconds| format!("{seconds:.1} s"));
+                text.push_str(&format!(
+                    "\nGC {}   ETA {}\nSegments scanned / processed / retired  {} / {} / {}\nCopied {:.2} MiB ({:.2} MiB/s)   Reclaimed {:.2} MiB",
+                    field(progress, "phase"),
+                    eta,
+                    field(progress, "segments_scanned"),
+                    field(progress, "segments_processed"),
+                    field(progress, "retired_segments"),
+                    mib("copied_bytes"),
+                    mib("copy_bytes_per_second"),
+                    mib("reclaimed_bytes"),
+                ));
+            }
+            text
+        }
         2 => format!(
             "Reads: {}   Writes: {}\nRead bytes: {}   Write bytes: {}\nCurrent rate: {} reads/s, {} writes/s\nByte rate: {} read B/s, {} write B/s\nDeduplicated writes: {}   Coalesced reads: {}\nRead/write queue: {}/{}   Inflight reads: {}\nLatency p50/p95/p99: {}/{}/{} ms",
             field(io, "reads"),

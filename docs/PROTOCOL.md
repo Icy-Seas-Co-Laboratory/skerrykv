@@ -30,7 +30,9 @@ regardless of host port publication.
 - `GET /cache/stats`: measured payload cache counters.
 - `POST /admin/cache-clear`: evict resident cache entries; active responses may
   still hold shared buffers. Returns `{ "cleared": true }`.
-- `POST /admin/gc?force=true`: run a collection pass; `force` defaults to false. Requires an explicitly configured service administrator credential. A v1 store returns HTTP 409 with offline upgrade instructions.
+- `GET /admin/gc?force=true` previews one collection pass and returns its space and time estimates. A concurrent maintenance operation can return `{"status":"busy"}`.
+- `POST /admin/gc?force=true` runs one pass and returns its result as JSON. With `follow=true`, the response uses `application/x-ndjson` and emits `{"type":"progress","data":{...}}` snapshots followed by a terminal `result` or `error` event. A started pass continues after the stream disconnects. `GET /status` also reports `gc.progress`.
+- Both GC methods default to `force=false`, require an explicitly configured service administrator credential, and return HTTP 409 for v1 stores.
 - `POST /admin/checkpoint?force=true`: request a v2 journal checkpoint; `force` defaults to false. Requires an explicitly configured `SKERRY_TOKEN` service administrator credential; MCP scoped read/write/maintenance credentials cannot authorize this HTTP route. V1 stores return HTTP 409. `GET /status` reports checkpoint progress, last result, and last error.
 - `POST /admin/shutdown`: HTTP 202; stops new admission and drains accepted work.
 

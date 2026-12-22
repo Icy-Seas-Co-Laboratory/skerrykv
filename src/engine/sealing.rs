@@ -152,6 +152,33 @@ impl Store {
     }
 }
 
+async fn run(store: Weak<Store>, changed: Arc<Notify>, stop: CancellationToken) {
+    while !stop.is_cancelled() {
+        let Some(storage) = store.upgrade() else {
+            break;
+        };
+        if let Some(id) = storage.seals.front() {
+            let cancel = stop.clone();
+            let result =
+                tokio::task::spawn_blocking(move || storage.finish_pending_seal(id, Some(&cancel)))
+                    .await;
+            if let Err(error) = result.context("segment sealer stopped").and_then(|r| r) {
+                tracing::error!(segment = %id, error = %error, "background segment seal failed");
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+        } else {
+            drop(storage);
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = changed.notified() => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,33 +232,6 @@ mod tests {
             assert_eq!(store.seal_metadata(id).unwrap().live, 0);
             assert!(store.get(&hashes[0]).unwrap().is_none());
             assert_eq!(store.get(&hashes[1]).unwrap().unwrap(), payloads[1]);
-        }
-    }
-}
-
-async fn run(store: Weak<Store>, changed: Arc<Notify>, stop: CancellationToken) {
-    while !stop.is_cancelled() {
-        let Some(storage) = store.upgrade() else {
-            break;
-        };
-        if let Some(id) = storage.seals.front() {
-            let cancel = stop.clone();
-            let result =
-                tokio::task::spawn_blocking(move || storage.finish_pending_seal(id, Some(&cancel)))
-                    .await;
-            if let Err(error) = result.context("segment sealer stopped").and_then(|r| r) {
-                tracing::error!(segment = %id, error = %error, "background segment seal failed");
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                }
-            }
-        } else {
-            drop(storage);
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = changed.notified() => {}
-            }
         }
     }
 }

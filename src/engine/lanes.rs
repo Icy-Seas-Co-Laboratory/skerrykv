@@ -951,7 +951,7 @@ mod tests {
                 .put_many(&[Bytes::from_static(b"legacy durable payload")])
                 .unwrap();
         }
-        let generation = selected_generation(directory.path()).unwrap().unwrap();
+        let generation = selected_generation(&config).unwrap().unwrap();
         // Isolated legacy-format fixture: the record/index encodings are shared.
         for path in activation_files(directory.path()).unwrap() {
             fs::remove_file(path).unwrap();

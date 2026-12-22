@@ -126,6 +126,9 @@ enum Command {
     Gc {
         #[arg(long)]
         force: bool,
+        /// Estimate the work and potential disk savings without collecting.
+        #[arg(long, visible_alias = "dry-run")]
+        estimate: bool,
         #[arg(
             long = "connect",
             alias = "url",
@@ -322,23 +325,25 @@ async fn main() -> Result<()> {
             println!("Delete acknowledged");
         }
         Command::BatchDelete { hashes, connect } => batch_delete(&connect, &hashes).await?,
-        Command::Gc { force, connect } => {
-            let path = if force {
-                "/v1/admin/gc?force=true"
-            } else {
-                "/v1/admin/gc"
-            };
-            println!(
-                "{}",
+        Command::Gc {
+            force,
+            estimate,
+            connect,
+        } => {
+            let path = format!("/v1/admin/gc?force={force}");
+            let result = if estimate {
                 request_json_with_timeout(
                     &connect,
-                    path,
-                    reqwest::Method::POST,
+                    &path,
+                    reqwest::Method::GET,
                     token(),
-                    Duration::from_secs(3600)
+                    Duration::from_secs(120),
                 )
                 .await?
-            );
+            } else {
+                follow_garbage_collection(&connect, &format!("{path}&follow=true")).await?
+            };
+            println!("{result}");
         }
         Command::Upgrade { path } => {
             let cfg = offline_config(&path)?;
@@ -835,6 +840,78 @@ fn offline_config(path: &Path) -> Result<Config> {
 async fn request_json(url: &str, path: &str, method: reqwest::Method) -> Result<serde_json::Value> {
     request_json_with_token(url, path, method, token()).await
 }
+
+async fn follow_garbage_collection(url: &str, path: &str) -> Result<serde_json::Value> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()?;
+    let mut request = client.post(format!("{}{}", url.trim_end_matches('/'), path));
+    if let Some(token) = token() {
+        request = request.bearer_auth(token);
+    }
+    let mut response = request.send().await.context("connecting to SkerryKV")?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("service returned {status}: {}", response.text().await?);
+    }
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .is_none_or(|value| value != server::GC_PROGRESS_MEDIA_TYPE)
+    {
+        // Older servers ignore follow and return the regular result.
+        return Ok(response.json().await?);
+    }
+    let mut line = Vec::new();
+    let mut printed_estimate = false;
+    while let Some(chunk) = response.chunk().await? {
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            line.extend_from_slice(part);
+            anyhow::ensure!(line.len() <= 64 * 1024, "GC status line exceeds 64 KiB");
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+            match serde_json::from_slice(&line)? {
+                server::GcEvent::Progress(progress) => {
+                    if !printed_estimate && let Some(estimate) = &progress.estimate {
+                        eprintln!(
+                            "GC estimate: {} segments, {:.2} MiB to copy, {:.2} MiB to reclaim, about {:.1}s",
+                            estimate.segments,
+                            estimate.copy_bytes as f64 / 1_048_576.0,
+                            estimate.reclaimable_bytes as f64 / 1_048_576.0,
+                            estimate.estimated_seconds,
+                        );
+                        printed_estimate = true;
+                    }
+                    let eta = progress
+                        .eta_seconds
+                        .map_or_else(|| "—".into(), |seconds| format!("{seconds:.1}s"));
+                    eprintln!(
+                        "GC {:?} ({:.1}s) | scanned {} segments / {} records ({:.0} records/s) | processed {} segments, retired {}, skipped {} | copied {:.2} MiB ({:.2} MiB/s) | relocated {} objects, reclaimed {:.2} MiB | ETA {}",
+                        progress.phase,
+                        progress.elapsed_seconds,
+                        progress.segments_scanned,
+                        progress.records_scanned,
+                        progress.records_scanned_per_second,
+                        progress.segments_processed,
+                        progress.retired_segments,
+                        progress.segments_skipped,
+                        progress.copied_bytes as f64 / 1_048_576.0,
+                        progress.copy_bytes_per_second / 1_048_576.0,
+                        progress.relocated_objects,
+                        progress.reclaimed_bytes as f64 / 1_048_576.0,
+                        eta,
+                    );
+                }
+                server::GcEvent::Result(result) => return Ok(result),
+                server::GcEvent::Error(error) => bail!("GC failed: {error}"),
+            }
+            line.clear();
+        }
+    }
+    bail!("GC progress connection closed before a result arrived; check skerry status --json")
+}
 async fn request_json_with_token(
     url: &str,
     path: &str,
@@ -895,6 +972,16 @@ mod maintenance_cli_tests {
                 .unwrap()
                 .command,
             Command::Gc { force: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["skerry", "gc", "--estimate", "--force"])
+                .unwrap()
+                .command,
+            Command::Gc {
+                estimate: true,
+                force: true,
+                ..
+            }
         ));
         assert!(matches!(
             Cli::try_parse_from(["skerry", "upgrade", "--path", "data"])

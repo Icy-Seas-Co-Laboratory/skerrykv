@@ -25,7 +25,7 @@ use futures_util::{
     FutureExt, StreamExt,
     stream::{FuturesOrdered, FuturesUnordered},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use crate::coordinator::{Coordinator, Priority, ResourceExhausted};
 
 pub const BATCH_MEDIA_TYPE: &str = "application/vnd.skerry.batch-v1";
+pub const GC_PROGRESS_MEDIA_TYPE: &str = "application/x-ndjson";
 pub const FRAME_HEADER_LEN: usize = 56;
 const REQUEST_PUT: u8 = 1;
 const REQUEST_GET: u8 = 2;
@@ -271,7 +272,10 @@ pub fn router_with_mcp_credentials(
         .route("/v1/objects/batch-delete", post(batch_delete))
         .route("/v1/cache/stats", get(cache_stats))
         .route("/v1/admin/cache-clear", post(cache_clear))
-        .route("/v1/admin/gc", post(collect_garbage))
+        .route(
+            "/v1/admin/gc",
+            get(estimate_garbage_collection).post(collect_garbage),
+        )
         .route("/v1/admin/checkpoint", post(checkpoint_journal))
         .route("/v1/admin/shutdown", post(shutdown_handler))
         .with_state(app.clone())
@@ -331,8 +335,9 @@ async fn admission(State(app): State<App>, req: Request, next: Next) -> Response
             .as_ref()
             .is_some_and(|t| bool::from(supplied.as_bytes().ct_eq(t.as_bytes())))
             || (!has_credentials && supplied.is_empty());
-        // Deletion always requires an explicitly configured service credential.
+        // Deletion and maintenance require an explicitly configured service credential.
         if ((req.method() == axum::http::Method::DELETE && path.starts_with("/v1/objects/"))
+            || (req.method() == axum::http::Method::GET && path == "/v1/admin/gc")
             || (req.method() == axum::http::Method::POST
                 && matches!(
                     path,
@@ -860,6 +865,13 @@ struct GcOptions {
     #[serde(default)]
     force: bool,
 }
+#[derive(Deserialize)]
+struct GcRunOptions {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    follow: bool,
+}
 fn require_v2(app: &App) -> std::result::Result<(), ApiError> {
     if !app.store.storage().deletion_enabled() {
         return Err(ApiError(StatusCode::CONFLICT,
@@ -867,14 +879,68 @@ fn require_v2(app: &App) -> std::result::Result<(), ApiError> {
     }
     Ok(())
 }
-async fn collect_garbage(State(app): State<App>, Query(options): Query<GcOptions>) -> ApiResult {
+async fn estimate_garbage_collection(
+    State(app): State<App>,
+    Query(options): Query<GcOptions>,
+) -> ApiResult {
     require_v2(&app)?;
     let result = app
         .store
-        .collect_garbage(options.force)
+        .estimate_garbage_collection(options.force)
         .await
         .map_err(internal)?;
     Ok(Json(result).into_response())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum GcEvent {
+    Progress(Box<crate::engine::GcProgressSnapshot>),
+    Result(serde_json::Value),
+    Error(String),
+}
+
+fn gc_event_line(event: GcEvent) -> std::result::Result<Bytes, serde_json::Error> {
+    let mut bytes = serde_json::to_vec(&event)?;
+    bytes.push(b'\n');
+    Ok(bytes.into())
+}
+
+async fn collect_garbage(State(app): State<App>, Query(options): Query<GcRunOptions>) -> ApiResult {
+    require_v2(&app)?;
+    if !options.follow {
+        let result = app
+            .store
+            .collect_garbage(options.force)
+            .await
+            .map_err(internal)?;
+        return Ok(Json(result).into_response());
+    }
+    let (progress, mut run) = app
+        .store
+        .start_garbage_collection(options.force)
+        .await
+        .map_err(internal)?;
+    let stream = async_stream::stream! {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let terminal = loop {
+            tokio::select! {
+                result = &mut run => break result.map_err(anyhow::Error::from).and_then(|result| result),
+                _ = interval.tick() => yield gc_event_line(GcEvent::Progress(Box::new(progress.snapshot()))),
+            }
+        };
+        yield gc_event_line(GcEvent::Progress(Box::new(progress.snapshot())));
+        yield gc_event_line(match terminal {
+            Ok(result) => GcEvent::Result(result),
+            Err(error) => GcEvent::Error(internal(error).1),
+        });
+    };
+    Ok((
+        [(header::CONTENT_TYPE, GC_PROGRESS_MEDIA_TYPE)],
+        Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 async fn checkpoint_journal(State(app): State<App>, Query(options): Query<GcOptions>) -> ApiResult {
@@ -1845,17 +1911,21 @@ mod tests {
         }
         assert!(!store.exists(inserted.hash).await.unwrap());
         for credential in ["read-secret", "write-secret", "maintenance-secret"] {
-            let response = app
-                .clone()
-                .oneshot(
-                    axum::http::Request::post("/v1/admin/gc")
-                        .header(header::AUTHORIZATION, format!("Bearer {credential}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            for method in [axum::http::Method::POST, axum::http::Method::GET] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(method)
+                            .uri("/v1/admin/gc")
+                            .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
         }
         let response = app
             .oneshot(
@@ -1867,6 +1937,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn garbage_collection_preview_and_live_status_match_the_run() {
+        use tower::ServiceExt;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.storage.root = directory.path().to_path_buf();
+        config.gc.min_free_mib = 0;
+        config.gc.max_bytes_per_second_mib = 1;
+        let store = Coordinator::open(config).await.unwrap();
+        store
+            .put(Bytes::from(vec![1; 2 * 1024 * 1024]))
+            .await
+            .unwrap();
+        let deleted = store.put(Bytes::from_static(b"obsolete")).await.unwrap();
+        store.storage().seal().unwrap();
+        store.delete(deleted.hash).await.unwrap();
+        let app = router_with_token(
+            store.clone(),
+            CancellationToken::new(),
+            Some("admin-secret".into()),
+        )
+        .unwrap();
+        let request = |method, uri| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let preview = app
+            .clone()
+            .oneshot(request(axum::http::Method::GET, "/v1/admin/gc?force=true"))
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(preview.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let preview: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(preview["estimate"]["segments"], 1);
+        assert_eq!(preview["estimate"]["copy_bytes"], 2 * 1024 * 1024 + 64);
+
+        let run = app
+            .clone()
+            .oneshot(request(
+                axum::http::Method::POST,
+                "/v1/admin/gc?force=true&follow=true",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(run.headers()[header::CONTENT_TYPE], GC_PROGRESS_MEDIA_TYPE);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = app
+                    .clone()
+                    .oneshot(request(axum::http::Method::GET, "/v1/status"))
+                    .await
+                    .unwrap();
+                let bytes = axum::body::to_bytes(status.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let progress = &status["gc"]["progress"];
+                if progress["copied_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)
+                    && status["gc"]["running"] == true
+                {
+                    assert_eq!(progress["estimate"]["segments"], 1);
+                    assert!(progress["eta_seconds"].as_f64().unwrap() > 0.0);
+                    assert!(progress["copy_bytes_per_second"].as_f64().unwrap() > 0.0);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(run.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let events = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<GcEvent>(line).unwrap())
+            .collect::<Vec<_>>();
+        let [.., GcEvent::Progress(progress), GcEvent::Result(result)] = events.as_slice() else {
+            panic!("expected a final progress snapshot and result");
+        };
+        assert_eq!(progress.retired_segments, 1);
+        assert_eq!(progress.eta_seconds, Some(0.0));
+        assert_eq!(result["copied_bytes"], preview["estimate"]["copy_bytes"]);
+        assert_eq!(
+            result["reclaimed_bytes"],
+            preview["estimate"]["reclaimable_bytes"]
+        );
         store.shutdown().await.unwrap();
     }
     #[tokio::test]

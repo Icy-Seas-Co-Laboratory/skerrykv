@@ -1,10 +1,27 @@
-use super::Store;
+use super::{Config, Store};
 use anyhow::Result;
 
 /// A write was rejected before touching storage because it would cross the configured free-space reserve.
 #[derive(Debug, thiserror::Error)]
 #[error("insufficient free disk space for write")]
 pub struct StorageFull;
+
+pub(super) fn index_required_free(config: &Config, additional: u64) -> u64 {
+    (config.storage.index_min_free_mib + 1)
+        .saturating_mul(1024 * 1024)
+        .saturating_add(additional)
+}
+
+pub(super) fn ensure_external_index_space(config: &Config, additional: u64) -> Result<()> {
+    if let Some(root) = &config.storage.index_root {
+        let required = index_required_free(config, additional);
+        if fs2::available_space(root)? < required {
+            return Err(anyhow::Error::from(StorageFull)
+                .context("insufficient free space on the index drive"));
+        }
+    }
+    Ok(())
+}
 
 impl Store {
     /// Ensure a write can proceed while preserving the larger configured store/stream reserve.
@@ -23,7 +40,7 @@ impl Store {
         if available < required {
             return Err(StorageFull.into());
         }
-        Ok(())
+        ensure_external_index_space(&self.config, 0)
     }
 }
 
@@ -55,5 +72,37 @@ mod tests {
         assert!(!first[0].duplicate);
         assert!(second[0].duplicate);
         assert_eq!(store.get(&first[0].hash).unwrap(), Some(payload.to_vec()));
+    }
+
+    #[test]
+    fn external_index_reserve_blocks_writes_before_archive_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.root = dir.path().join("archive");
+        let index = dir.path().join("fast-index");
+        std::fs::create_dir(&index).unwrap();
+        config.storage.index_root = Some(index);
+        config.storage.index_min_free_mib = 0;
+        let store = Store::open(&config).unwrap();
+        let before = store.status().unwrap();
+        drop(store);
+
+        // Opening a healthy generation remains possible when the reserve is high.
+        config.storage.index_min_free_mib = 65_536;
+        let store = Store::open(&config).unwrap();
+        let error = super::ensure_external_index_space(&config, u64::MAX).unwrap_err();
+        assert!(error.is::<StorageFull>());
+        if super::ensure_external_index_space(&config, 0).is_err() {
+            assert!(
+                store
+                    .put_many(&[Bytes::from_static(b"rejected")])
+                    .unwrap_err()
+                    .is::<StorageFull>()
+            );
+            assert_eq!(
+                store.status().unwrap().physical_bytes,
+                before.physical_bytes
+            );
+        }
     }
 }
