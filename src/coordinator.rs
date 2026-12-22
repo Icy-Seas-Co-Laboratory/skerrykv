@@ -2053,12 +2053,30 @@ mod cancellation_tests {
             let store = store.clone();
             tokio::spawn(async move { store.shutdown().await })
         };
-        writing.await.unwrap().unwrap();
+        let hash = *blake3::hash(&bytes.repeat(4)).as_bytes();
+        let committed = match writing.await.unwrap() {
+            Ok(result) => {
+                assert_eq!(result.hash, hash);
+                true
+            }
+            Err(error) => {
+                // Shutdown may close admission while the upload is preparing.
+                assert_eq!(error.to_string(), "service is not accepting writes");
+                false
+            }
+        };
         tokio::time::timeout(Duration::from_secs(5), finishing)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        drop(storage);
+        let config = store.config.clone();
+        drop(store);
+        assert_eq!(
+            Store::open(&config).unwrap().exists(&hash).unwrap(),
+            committed
+        );
     }
 
     #[tokio::test]
